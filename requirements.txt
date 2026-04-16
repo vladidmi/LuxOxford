@@ -1,0 +1,8 @@
+streamlit==1.55.0
+folium==0.20.0
+streamlit-folium==0.24.0
+osmnx==1.9.1
+pandas==2.2.3
+shapely==2.0.7
+pyproj==3.7.0
+geopandas==1.1.3
