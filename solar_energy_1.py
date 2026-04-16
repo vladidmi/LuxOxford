@@ -377,15 +377,11 @@ if st.session_state.polygon_results:
     styled_df = (
         df.style.format("{:.0f}", subset=numeric_cols)
         .set_properties(
-            **{
-                "background-color": "rgba(255, 99, 71, 0.2)",
-            },
+            **{"background-color": "rgba(255, 99, 71, 0.2)", "color": "black"},
             subset=["Shadowed Area (m²)"],
         )
         .set_properties(
-            **{
-                "background-color": "rgba(144, 238, 144, 0.2)",
-            },
+            **{"background-color": "rgba(144, 238, 144, 0.2)", "color": "black"},
             subset=["Clear Area (m²)"],
         )
     )
