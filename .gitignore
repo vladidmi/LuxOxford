@@ -9,6 +9,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 cache/buildings/
+saved_cases/
 
 
 # OS generated files

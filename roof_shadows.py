@@ -19,6 +19,30 @@ def shadow_footprint(footprint, height_difference):
     return transform(_TO_LONLAT, GeometryCollection([metres, tip]).convex_hull)
 
 
+def raised_ground_shadow(footprint, extra_height, support_footprint, base_height):
+    """Show only extra ground shade after a raised roof's ray clears its main roof.
+
+    A raised section first shades the roof below it. If that relative-height
+    shadow ends on the supporting roof, it cannot create a separate ground
+    shadow. Once it crosses an edge, only shade beyond the main building's
+    existing ground shadow is an additional visible contribution.
+    """
+    if support_footprint is None:
+        return shadow_footprint(footprint, base_height + extra_height)
+
+    roof_cast = shadow_footprint(footprint, extra_height)
+    if roof_cast is None:
+        return None
+    over_edge = roof_cast.difference(unary_union([support_footprint, footprint]))
+    if over_edge.is_empty or transform(_TO_METRES, over_edge).area < 0.25:
+        return None
+
+    full_cast = shadow_footprint(footprint, base_height + extra_height)
+    base_cast = shadow_footprint(support_footprint, base_height)
+    extra_cast = full_cast.difference(base_cast)
+    return None if extra_cast.is_empty else extra_cast
+
+
 def roof_height(panel, buildings, raised_roofs):
     """Find the roof that contains most of a panel; raised sections take priority."""
     candidates = []

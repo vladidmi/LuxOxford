@@ -5,12 +5,20 @@ import math
 import os
 from pathlib import Path
 import tempfile
+from uuid import uuid4
 
 
 def validate_features(features):
     if not isinstance(features, list):
         raise ValueError("Saved drawings must be a list.")
+    seen_ids = set()
     for entry in features:
+        entry.setdefault("id", uuid4().hex)
+        if not isinstance(entry["id"], str) or not entry["id"]:
+            raise ValueError("Saved drawing has an invalid ID.")
+        if entry["id"] in seen_ids:
+            raise ValueError("Saved drawings have duplicate IDs.")
+        seen_ids.add(entry["id"])
         if entry["kind"] not in ("Draw solar panels", "Draw higher roof"):
             raise ValueError("Unknown drawing type.")
         if entry["geometry"]["type"] not in ("Polygon", "MultiPolygon"):
