@@ -4,18 +4,45 @@ from folium.plugins import Draw
 from streamlit_folium import st_folium
 import osmnx as ox
 import pandas as pd
-from shapely.geometry import shape, GeometryCollection, mapping
-from shapely.affinity import translate
+from shapely.geometry import shape, mapping
 from shapely.ops import unary_union
 import warnings
 from pyproj import Geod
-import os
+from pathlib import Path
+import json
+import subprocess
+import sys
+from html import escape
 import geopandas as gpd
+from building_cache import fetch_coverage, load_buildings, save_buildings
+from roof_shadows import panel_shadows, roof_height, shadow_footprint
+from case_storage import load_case, save_case
 
 warnings.filterwarnings("ignore")
 
 # Configure OSMnx to timeout quickly
 ox.settings.timeout = 25
+DATA_PATH = Path(__file__).resolve().parent / "local_buildings_10km.geojson"
+BUILDING_CACHE_PATH = Path(__file__).resolve().parent / "cache" / "buildings"
+CASE_PATH = Path(__file__).resolve().parent / "saved_cases"
+CASE_LOCATIONS = [
+    ("Cardross Golf Club", "Main Rd, Cardross, Dumbarton G82 5LB", 55.9615, -4.6486),
+    ("British Library South West Face", "British Library, Boston Spa, Wetherby LS23 7BQ", 53.91959, -1.32116),
+    ("Tongland Power Station", "Tongland Power Station, Dumfries & Galloway DG6 4LT", 54.859668, -4.034442),
+    ("British Library B31", "British Library, Boston Spa, Wetherby LS23 7BQ", 53.91959, -1.32116),
+    ("Plymouth Peninsular Dental School", "20 Research Way, Plymouth PL6 8BT", 50.417855, -4.110203),
+]
+CASE_BUTTON_LABELS = [
+    "Cardross",
+    "BL South West",
+    "Tongland",
+    "BL B31",
+    "Plymouth Dental",
+]
+# Match the extent requested by download_openstreet_data.py.
+LOCAL_COVERAGE = ox.utils_geo.bbox_to_poly(
+    bbox=ox.utils_geo.bbox_from_point((51.7639, -1.2198), dist=10000)
+)
 
 
 # --- Helper Function for Area Math ---
@@ -31,15 +58,42 @@ def calculate_true_area(geom, geod):
 
 
 @st.cache_data
-def load_local_buildings():
+def load_local_buildings(data_mtime):
     """Loads the pre-downloaded 10km building dataset into memory"""
-    if os.path.exists("local_buildings_10km.geojson"):
-        return gpd.read_file("local_buildings_10km.geojson")
+    if DATA_PATH.exists():
+        return gpd.read_file(DATA_PATH)
     else:
         st.error(
             "Local building data not found! Please run the downloader script first."
         )
         return None
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_api_buildings(polygon_json):
+    """Cache buildings including roof tags; bound lookup queueing and retries."""
+    try:
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("fetch_buildings.py"))],
+            input=polygon_json,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=35,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            "Building lookup exceeded 35 seconds. The map server may be busy. "
+            "Try again later or calculate a smaller area."
+        ) from exc
+    if result.returncode:
+        print(result.stderr)
+        raise RuntimeError("Building lookup failed. Please try again later.")
+    features = json.loads(result.stdout)["features"]
+    if not features:
+        return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
+    return gpd.GeoDataFrame.from_features(features, crs="EPSG:4326")
 
 
 def approximate_irr(cash_flows, iterations=100):
@@ -75,20 +129,14 @@ def approximate_irr(cash_flows, iterations=100):
 
 
 # Load the data into memory
-local_buildings_gdf = load_local_buildings()
+local_buildings_gdf = load_local_buildings(
+    DATA_PATH.stat().st_mtime_ns if DATA_PATH.exists() else None
+)
 
 # --- UI Setup ---
 st.set_page_config(layout="wide", page_title="Solar Area & Shadow Calculator")
-st.title("☀️ LuxOxford: Smart Solar ROI & Placement Calculator")
-st.markdown(
-    """
-**How to use this tool:**
-1. Select your preferred **Base Map View** (OpenStreetMap is now default).
-2. Use the **Polygon Tool** (hexagon icon) to draw your areas.
-3. Click **"Calculate Solar Energy"**. Numbers will appear on your drawn polygons to match the table.
-4. Adjust your inputs (⚙️ panel efficiency, grid electricity price, panel costs and others) at the bottom.
-"""
-)
+st.title("☀️ LuxOxford")
+st.caption("Place rooftop solar panels, add raised roof sections, and estimate shading, energy and costs.")
 
 # --- Initialize Session State ---
 if "map_center" not in st.session_state:
@@ -99,19 +147,185 @@ if "polygon_results" not in st.session_state:
     st.session_state.polygon_results = None
 if "map_layers" not in st.session_state:
     st.session_state.map_layers = None
+if "drawn_features" not in st.session_state:
+    st.session_state.drawn_features = []
+if "drawing_mode" not in st.session_state:
+    st.session_state.drawing_mode = "Draw solar panels"
+if "map_epoch" not in st.session_state:
+    st.session_state.map_epoch = 0
+if "selected_case" not in st.session_state:
+    st.session_state.selected_case = None
+if "building_data_source" not in st.session_state:
+    st.session_state.building_data_source = None
+
+
+def remember_drawings(drawings):
+    known = {entry["geometry_key"] for entry in st.session_state.drawn_features}
+    added = False
+    for drawing in drawings or []:
+        geometry = drawing.get("geometry", {})
+        if geometry.get("type") not in ("Polygon", "MultiPolygon"):
+            continue
+        geometry_key = json.dumps(geometry, sort_keys=True)
+        if geometry_key in known:
+            continue
+        st.session_state.drawn_features.append({
+            "geometry": geometry,
+            "geometry_key": geometry_key,
+            "kind": st.session_state.drawing_mode,
+            "extra_height": st.session_state.higher_roof_height,
+        })
+        known.add(geometry_key)
+        added = True
+    if added:
+        st.session_state.map_layers = None
+        st.session_state.polygon_results = None
+        st.session_state.building_data_source = None
+    return added
+
+
+def case_file(case_name):
+    index = next(i for i, case in enumerate(CASE_LOCATIONS) if case[0] == case_name)
+    return CASE_PATH / f"case_{index + 1}.json"
+
+
+def save_current_case():
+    if st.session_state.selected_case:
+        save_case(case_file(st.session_state.selected_case[0]), st.session_state.drawn_features)
+
+
+panel_count = sum(
+    entry["kind"] == "Draw solar panels"
+    for entry in st.session_state.drawn_features
+)
+roof_count = len(st.session_state.drawn_features) - panel_count
+
+map_column, controls_column = st.columns([2.2, 1.4], gap="medium")
+with controls_column:
+    st.markdown("#### 1. Choose a location")
+    case_columns = st.columns(2, gap="small")
+    for index, ((case_name, address, latitude, longitude), button_label) in enumerate(
+        zip(CASE_LOCATIONS, CASE_BUTTON_LABELS)
+    ):
+        with case_columns[index % 2]:
+            if st.button(button_label, key=f"case_{case_name}",
+                         use_container_width=True, help=f"{case_name} · {address}"):
+                try:
+                    save_current_case()
+                    saved_features = load_case(case_file(case_name))
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    st.error(f"Could not switch saved cases: {exc}")
+                    st.stop()
+                st.session_state.map_center = [latitude, longitude]
+                st.session_state.map_zoom = 19
+                st.session_state.selected_case = (case_name, address)
+                st.session_state.map_layers = None
+                st.session_state.polygon_results = None
+                st.session_state.building_data_source = None
+                st.session_state.drawn_features = saved_features
+                st.session_state.map_epoch += 1
+                st.rerun()
+    if st.session_state.selected_case:
+        st.caption(st.session_state.selected_case[1])
+    else:
+        st.caption("Choose a case or move the map to your own building.")
+
+    base_map = st.selectbox(
+        "Map view", ["OpenStreetMap", "Satellite View", "Standard Clean View"],
+        key="base_map_view",
+    )
+
+    st.markdown("#### 2. Draw on the map")
+    mode = st.radio("Drawing mode", ["Draw solar panels", "Draw higher roof"],
+                    key="drawing_mode")
+    if mode == "Draw higher roof":
+        st.number_input("Height above the main roof (m)", min_value=0.1,
+                        max_value=100.0, value=3.0, step=0.5,
+                        key="higher_roof_height")
+    elif "higher_roof_height" not in st.session_state:
+        st.session_state.higher_roof_height = 3.0
+    calculate_clicked = st.button(
+        "Calculate solar energy", type="primary", use_container_width=True
+    )
+    st.caption(f"Drawn: {panel_count} panel area(s) · {roof_count} higher roof section(s)")
+    if st.session_state.drawn_features:
+        with st.expander("Edit panel areas and raised-roof heights"):
+            st.caption("Area overrides keep the polygon's shading percentage. Heights are metres above the main roof.")
+            with st.form(f"drawing_edits_{st.session_state.map_epoch}"):
+                changes = []
+                panel_number = roof_number = 0
+                for entry in st.session_state.drawn_features:
+                    if entry["kind"] == "Draw solar panels":
+                        panel_number += 1
+                        measured = calculate_true_area(shape(entry["geometry"]), Geod(ellps="WGS84"))
+                        override = st.checkbox(
+                            f"Override area for Polygon {panel_number}",
+                            value=entry.get("area_override") is not None,
+                            key=f"override_{st.session_state.map_epoch}_{panel_number}",
+                        )
+                        area = st.number_input(
+                            f"Polygon {panel_number} area (m²) — drawn: {measured:.1f}",
+                            min_value=0.01, value=max(0.01, float(entry.get("area_override") or measured)),
+                            key=f"area_{st.session_state.map_epoch}_{panel_number}",
+                        )
+                        changes.append((entry, "area_override", area if override else None))
+                    else:
+                        roof_number += 1
+                        height = st.number_input(
+                            f"Raised roof {roof_number}: height above main roof (m)",
+                            min_value=0.1, value=float(entry["extra_height"]), step=0.5,
+                            key=f"roof_{st.session_state.map_epoch}_{roof_number}",
+                        )
+                        changes.append((entry, "extra_height", height))
+                if st.form_submit_button("Apply changes"):
+                    for entry, field, value in changes:
+                        entry[field] = value
+                    st.session_state.map_layers = None
+                    st.session_state.polygon_results = None
+                    st.session_state.map_epoch += 1
+                    try:
+                        save_current_case()
+                    except (OSError, ValueError) as exc:
+                        st.error(f"Changes applied but could not be saved: {exc}")
+                        st.stop()
+                    st.rerun()
+    if st.button("Save case drawings", disabled=not st.session_state.selected_case,
+                 use_container_width=True):
+        try:
+            save_current_case()
+            st.success("Case drawings saved on this computer.")
+        except (OSError, ValueError) as exc:
+            st.error(f"Could not save case: {exc}")
+    st.caption("Case buttons restore saved drawings. Switching cases saves the current case automatically.")
+    if st.button("Clear drawings", use_container_width=True,
+                 disabled=not st.session_state.drawn_features):
+        st.session_state.drawn_features = []
+        st.session_state.map_layers = None
+        st.session_state.polygon_results = None
+        st.session_state.building_data_source = None
+        st.session_state.map_epoch += 1
+        try:
+            save_current_case()
+        except (OSError, ValueError) as exc:
+            st.error(f"Drawings cleared in this session but could not be saved: {exc}")
+            st.stop()
+        st.rerun()
 
 # --- Map Layout Preserver ---
-# Initialize the map with OpenStreetMap natively built-in as the base pancake
+# Keep the selected base map visible across Streamlit reruns.
 m = folium.Map(
-    location=st.session_state.map_center, zoom_start=18, tiles="OpenStreetMap"
+    location=st.session_state.map_center, zoom_start=st.session_state.map_zoom, tiles=None
 )
+folium.TileLayer(
+    "OpenStreetMap", name="OpenStreetMap", show=base_map == "OpenStreetMap"
+).add_to(m)
 
 # Add the Satellite layer, but hide it by default
 folium.TileLayer(
     tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
     attr="Tiles &copy; Esri",
     name="Satellite View",
-    show=False,  # <--- THIS KEEPS IT HIDDEN UNTIL CLICKED
+    show=base_map == "Satellite View",
     control=True,
 ).add_to(m)
 
@@ -119,64 +333,111 @@ folium.TileLayer(
 folium.TileLayer(
     "cartodbpositron",
     name="Standard Clean View",
-    show=False,  # <--- THIS KEEPS IT HIDDEN UNTIL CLICKED
+    show=base_map == "Standard Clean View",
     control=True,
 ).add_to(m)
 
 
-# --- Render Calculated Layers ---
+# Ground shadow silhouettes sit below buildings and panels. Panel shading is
+# calculated separately at roof height and drawn above the orange panel areas.
 if st.session_state.map_layers:
-    fg_target = folium.FeatureGroup(name="Calculated Areas", show=True)
-
-    # Render polygons and their ID numbers
-    for idx, t_geom in enumerate(st.session_state.map_layers["targets"]):
-        # Draw the orange polygon
+    fg_paths = folium.FeatureGroup(name="Building shadows", show=True)
+    for path in st.session_state.map_layers.get("shadow_paths", []):
         folium.GeoJson(
-            t_geom, style_function=lambda x: {"color": "orange", "fillOpacity": 0.5}
-        ).add_to(fg_target)
+            path["geom"],
+            style_function=lambda x: {
+                "color": "#334155",
+                "weight": 0.8,
+                "fillColor": "#334155",
+                "fillOpacity": 0.3,
+            },
+            tooltip=path["label"],
+        ).add_to(fg_paths)
+    fg_paths.add_to(m)
 
-        # Calculate the center point for the label
-        poly_shape = shape(t_geom)
-        centroid = poly_shape.centroid
-
-        # Add the numbered label on the map
-        folium.Marker(
-            location=[centroid.y, centroid.x],
-            icon=folium.DivIcon(
-                html=f"""<div style="font-family: Arial; font-size: 18pt; font-weight: bold; color: white; 
-                            text-shadow: 2px 2px 4px #000000, -1px -1px 2px #000000; text-align: center;">
-                            {idx + 1}
-                         </div>""",
-                icon_size=(30, 30),
-                icon_anchor=(15, 15),
-            ),
-        ).add_to(fg_target)
-
-    fg_target.add_to(m)
-
-    fg_buildings = folium.FeatureGroup(name="Buildings", show=True)
+    fg_buildings = folium.FeatureGroup(name="Mapped buildings", show=True)
     for b_dict in st.session_state.map_layers["buildings"]:
+        height_label = f"Building height (used for shadows): {b_dict['height']:.1f} m"
+        roof_tags = b_dict.get("roof", {})
+        roof_shape = escape(str(roof_tags.get("roof:shape", "Not mapped")))
+        building_tooltip = f"{height_label}<br>Roof shape: {roof_shape}"
+        roof_details = "".join(
+            f"<br>{escape(key)}: {escape(str(value))}"
+            for key, value in sorted(roof_tags.items())
+        )
+        building_popup = height_label + (roof_details or "<br>Roof information: Not mapped")
         folium.GeoJson(
             b_dict["geom"],
             style_function=lambda x: {
-                "color": "#3498db",
-                "weight": 2,
-                "fillOpacity": 0.4,
+                "color": "#0877bd",
+                "weight": 3,
+                "fillColor": "#38bdf8",
+                "fillOpacity": 0.12,
             },
+            tooltip=folium.Tooltip(building_tooltip),
+            popup=folium.Popup(building_popup, max_width=300),
         ).add_to(fg_buildings)
     fg_buildings.add_to(m)
 
-    fg_shadows = folium.FeatureGroup(name="Shadows", show=True)
+fg_panels = folium.FeatureGroup(name="Solar panel areas", show=True)
+panel_geometries = (
+    st.session_state.map_layers["targets"] if st.session_state.map_layers
+    else [entry["geometry"] for entry in st.session_state.drawn_features
+          if entry["kind"] == "Draw solar panels"]
+)
+for panel_index, t_geom in enumerate(panel_geometries, start=1):
+    folium.GeoJson(
+        t_geom,
+        style_function=lambda x: {
+            "color": "#b45309", "weight": 3,
+            "fillColor": "#f59e0b", "fillOpacity": 0.72,
+        },
+        tooltip=f"Solar panel area {panel_index}",
+    ).add_to(fg_panels)
+fg_panels.add_to(m)
+
+fg_raised = folium.FeatureGroup(name="Higher roof sections", show=True)
+roof_number = 0
+for entry in st.session_state.drawn_features:
+    if entry["kind"] != "Draw higher roof":
+        continue
+    roof_number += 1
+    folium.GeoJson(
+        entry["geometry"],
+        style_function=lambda x: {
+            "color": "#6b21a8", "weight": 3,
+            "fillColor": "#a855f7", "fillOpacity": 0.62,
+        },
+        tooltip=f"Raised roof {roof_number}: +{entry['extra_height']:.1f} m above main roof",
+    ).add_to(fg_raised)
+fg_raised.add_to(m)
+
+if st.session_state.map_layers:
+    fg_shaded = folium.FeatureGroup(name="Shade on panels", show=True)
     for s_geom in st.session_state.map_layers["shadows"]:
         folium.GeoJson(
             s_geom,
             style_function=lambda x: {
-                "color": "black",
-                "weight": 0,
-                "fillOpacity": 0.5,
+                "color": "#111827", "weight": 1,
+                "fillColor": "#111827", "fillOpacity": 0.76,
             },
-        ).add_to(fg_shadows)
-    fg_shadows.add_to(m)
+            tooltip="Panel area in shade",
+        ).add_to(fg_shaded)
+    fg_shaded.add_to(m)
+
+    fg_labels = folium.FeatureGroup(name="Panel numbers", show=True)
+    for idx, t_geom in enumerate(panel_geometries):
+        centroid = shape(t_geom).centroid
+        folium.Marker(
+            location=[centroid.y, centroid.x],
+            icon=folium.DivIcon(
+                html=f"""<div style="font-family: Arial; font-size: 18pt; font-weight: bold; color: white;
+                            text-shadow: 2px 2px 4px #000000, -1px -1px 2px #000000; text-align: center;">
+                            {idx + 1}</div>""",
+                icon_size=(30, 30), icon_anchor=(15, 15),
+            ),
+        ).add_to(fg_labels)
+    fg_labels.add_to(m)
 
 draw = Draw(
     draw_options={
@@ -187,21 +448,47 @@ draw = Draw(
         "circlemarker": False,
         "polygon": True,
     },
-    edit_options={"edit": False},
+    edit_options={"edit": False, "remove": False},
 )
 draw.add_to(m)
 folium.LayerControl(position="topright").add_to(m)
 
-output = st_folium(
-    m, width=1000, height=500, key="main_map", returned_objects=["all_drawings"]
-)
+with map_column:
+    if st.session_state.polygon_results:
+        st.success("Calculation complete. Review the shading results below the map, then adjust the energy and cost assumptions.")
+    elif panel_count:
+        st.info("Next: add any higher roof sections, then click **Calculate solar energy**. Each raised section needs its height above the main roof.")
+    elif mode == "Draw higher roof":
+        st.info("Draw the raised roof section with the polygon icon at the top left of the map. Then switch to **Draw solar panels** and mark the panel area.")
+    else:
+        st.info("Next: draw a solar panel area. Click the polygon icon at the top left of the map, mark the roof corners, then click the first corner to finish.")
+    output = st_folium(
+        m, height=500, use_container_width=True,
+        key=f"main_map_{st.session_state.map_epoch}",
+        returned_objects=["all_drawings"]
+    )
+if remember_drawings(output.get("all_drawings")):
+    try:
+        save_current_case()
+    except (OSError, ValueError) as exc:
+        st.error(f"Drawings kept in this session but could not be saved: {exc}")
+        st.stop()
+    st.rerun()
+st.caption("Map key: orange = panels · purple = higher roof · blue outline = mapped building · grey = building shadow on the ground · dark area on orange = panel shade.")
+if st.session_state.map_layers:
+    st.caption(
+        "Hover over or click a blue building to see its height. Heights use mapped "
+        "values where available, otherwise 3 m per storey or a 6 m default."
+    )
+    if st.session_state.building_data_source:
+        st.caption(f"Building data: {st.session_state.building_data_source}.")
 
 # --- Calculation Trigger ---
-if st.button("Calculate Solar Energy", type="primary"):
-    all_drawings = output.get("all_drawings")
+if calculate_clicked:
+    all_drawings = st.session_state.drawn_features
 
-    if not all_drawings:
-        st.warning("Please draw at least one polygon on the map first!")
+    if not any(d["kind"] == "Draw solar panels" for d in all_drawings):
+        st.warning("Please draw at least one solar panel polygon on the map first!")
     else:
         status_text = st.empty()
 
@@ -210,13 +497,21 @@ if st.button("Calculate Solar Energy", type="primary"):
             status_text.info("⚡ Step 1/4: Optimizing geometries...")
             geod = Geod(ellps="WGS84")
             target_polygons = []
+            target_overrides = []
 
+            higher_roofs = []
             for d in all_drawings:
                 if d["geometry"]["type"] in ["Polygon", "MultiPolygon"]:
                     geom = shape(d["geometry"])
                     if not geom.is_valid:
                         geom = geom.buffer(0)
-                    target_polygons.append(geom)
+                    if geom.is_empty:
+                        continue
+                    if d["kind"] == "Draw higher roof":
+                        higher_roofs.append({"shape": geom, "extra_height": d["extra_height"]})
+                    else:
+                        target_polygons.append(geom)
+                        target_overrides.append(d.get("area_override"))
 
             if not target_polygons:
                 st.error(
@@ -226,7 +521,9 @@ if st.button("Calculate Solar Energy", type="primary"):
 
             # Buffer logic to pull nearby buildings
             unified_targets = unary_union(target_polygons)
-            buffered_area = unified_targets.buffer(0.0004)
+            buffered_area = unary_union(
+                target_polygons + [roof["shape"] for roof in higher_roofs]
+            ).buffer(0.0004)
 
             # 2. Fetch Buildings (Local First, API Fallback)
             status_text.info("📡 Step 2/4: Fetching building data...")
@@ -235,32 +532,53 @@ if st.button("Calculate Solar Energy", type="primary"):
             # Attempt 1: Try local data
             if local_buildings_gdf is not None:
                 try:
-                    local_match = local_buildings_gdf[
-                        local_buildings_gdf.intersects(buffered_area)
-                    ].copy()
-                    if not local_match.empty:
+                    indices = local_buildings_gdf.sindex.query(
+                        buffered_area, predicate="intersects"
+                    )
+                    local_match = local_buildings_gdf.iloc[indices].copy()
+                    if LOCAL_COVERAGE.covers(buffered_area):
                         buildings = local_match
+                        st.session_state.building_data_source = "local Oxford dataset"
                 except Exception as e:
                     print(
                         f"Error processing local building data: {e}. Falling back to API."
                     )
                     pass  # If this fails, we just let it fall through to Attempt 2
 
-            # Attempt 2: If Attempt 1 failed OR returned empty, use Overpass API
-            if buildings is None or buildings.empty:
-                status_text.info(
-                    "📡 Step 2/4: Local data empty/missing. Fetching from API..."
-                )
+            # Reuse a saved download when its coverage includes the new drawing.
+            if buildings is None:
+                buildings = load_buildings(buffered_area, BUILDING_CACHE_PATH)
+                if buildings is not None:
+                    st.session_state.building_data_source = "saved local download"
+
+            # Download a larger neighborhood once so later panel drawings at
+            # the same building can use the saved file without another request.
+            if buildings is None:
+                status_text.info("📡 Step 2/4: Downloading nearby buildings...")
                 try:
-                    buildings = ox.features_from_polygon(
-                        buffered_area, {"building": True}
+                    coverage = fetch_coverage(buffered_area)
+                    downloaded = fetch_api_buildings(
+                        json.dumps(mapping(coverage), sort_keys=True)
                     )
                 except Exception as e:
-                    print(f"Error fetching building data from API: {e}")
-                    buildings = None
+                    status_text.empty()
+                    st.error(str(e))
+                    st.info("Calculation stopped because building and shadow data are unavailable.")
+                    st.stop()
+                try:
+                    save_buildings(coverage, downloaded, BUILDING_CACHE_PATH)
+                    st.session_state.building_data_source = "new download saved locally"
+                except OSError as exc:
+                    st.warning(f"Building data was downloaded but could not be saved: {exc}")
+                    st.session_state.building_data_source = "new download (not saved)"
+                buildings = downloaded.loc[
+                    downloaded.geometry.intersects(buffered_area)
+                ].copy()
 
             shadow_geometries = []
+            shadow_paths = []
             building_data = []
+            building_shapes = []
 
             # 3. Process Shadows
             if buildings is not None and not buildings.empty:
@@ -290,15 +608,45 @@ if st.button("Calculate Solar Energy", type="primary"):
                         b_geom = b_geom.buffer(0)
 
                     height = building["estimated_height"]
-                    y_offset = height * 0.000030
-                    x_offset = 0.00000
+                    building_shapes.append({"shape": b_geom, "height": height})
+                    roof_tags = {
+                        key: str(value)
+                        for key, value in building.items()
+                        if key.startswith("roof:") and pd.notna(value)
+                    }
+                    building_data.append(
+                        {"geom": mapping(b_geom), "height": height, "roof": roof_tags}
+                    )
 
-                    shadow_tip = translate(b_geom, xoff=x_offset, yoff=y_offset)
-                    full_shadow_geom = GeometryCollection(
-                        [b_geom, shadow_tip]
-                    ).convex_hull
-                    shadow_geometries.append(full_shadow_geom)
-                    building_data.append({"geom": mapping(b_geom), "height": height})
+            raised_shapes = []
+            for roof in higher_roofs:
+                base_height = roof_height(roof["shape"], building_shapes, []) or 6.0
+                raised_shapes.append({
+                    "shape": roof["shape"],
+                    "height": base_height + roof["extra_height"],
+                    "extra_height": roof["extra_height"],
+                })
+
+            # Show the full ground shadow from every nearby structure. Remove
+            # panel footprints so only the roof-aware shade layer colors panels.
+            for item in building_shapes + raised_shapes:
+                ground_shadow = shadow_footprint(item["shape"], item["height"])
+                if ground_shadow is None:
+                    continue
+                visible_shadow = ground_shadow.difference(
+                    unary_union([item["shape"], unified_targets])
+                )
+                if visible_shadow.is_empty:
+                    continue
+                source = (
+                    f"Higher roof (+{item['extra_height']:.1f} m)"
+                    if "extra_height" in item else
+                    f"Mapped building ({item['height']:.1f} m)"
+                )
+                shadow_paths.append({
+                    "geom": mapping(visible_shadow),
+                    "label": f"Ground shadow from {source}",
+                })
 
             # 4. Math and Intersections
             status_text.info("🧮 Step 4/4: Computing targeted intersections...")
@@ -308,19 +656,18 @@ if st.button("Calculate Solar Energy", type="primary"):
             for idx, poly in enumerate(target_polygons):
                 total_area = calculate_true_area(poly, geod)
 
-                relevant_shadows = [s for s in shadow_geometries if s.intersects(poly)]
-
-                if relevant_shadows:
-                    try:
-                        merged_local_shadows = unary_union(relevant_shadows)
-                        shadowed_geom = poly.intersection(merged_local_shadows)
-                        shadowed_area = calculate_true_area(shadowed_geom, geod)
-                    except Exception:
-                        shadowed_area = 0.0
-                else:
-                    shadowed_area = 0.0
+                panel_height = roof_height(poly, building_shapes, raised_shapes)
+                shadowed_geom = panel_shadows(
+                    poly, panel_height, building_shapes, raised_shapes
+                )
+                shadowed_area = calculate_true_area(shadowed_geom, geod)
+                if not shadowed_geom.is_empty:
+                    shadow_geometries.append(shadowed_geom)
 
                 shadowed_area = min(shadowed_area, total_area)
+                if target_overrides[idx] is not None and total_area > 0:
+                    shadowed_area *= target_overrides[idx] / total_area
+                    total_area = target_overrides[idx]
                 clear_area = total_area - shadowed_area
                 effective_area = clear_area + (shadowed_area * 0.5)
 
@@ -328,6 +675,7 @@ if st.button("Calculate Solar Energy", type="primary"):
                     {
                         "Include": True,
                         "Polygon ID": f"Polygon {idx + 1}",
+                        "Roof height (m)": round(panel_height, 1),
                         "Total Area (m²)": round(total_area, 1),
                         "Clear Area (m²)": round(clear_area, 1),
                         "Shadowed Area (m²)": round(shadowed_area, 1),
@@ -341,11 +689,8 @@ if st.button("Calculate Solar Energy", type="primary"):
                 "targets": mapped_targets,
                 "buildings": building_data,
                 "shadows": [mapping(s) for s in shadow_geometries],
+                "shadow_paths": shadow_paths,
             }
-            st.session_state.map_center = [
-                unified_targets.centroid.y,
-                unified_targets.centroid.x,
-            ]
 
             status_text.empty()
             st.rerun()
@@ -357,7 +702,18 @@ if st.button("Calculate Solar Energy", type="primary"):
 # --- Display Data Table and Financial Inputs ---
 if st.session_state.polygon_results:
     st.markdown("---")
-    st.markdown("### 📊 Polygon Breakdown")
+    st.subheader("Shading results")
+    summary_left, summary_middle, summary_right = st.columns(3)
+    summary_left.metric("Panel areas", len(st.session_state.polygon_results))
+    summary_middle.metric(
+        "Total panel area",
+        f"{sum(row['Total Area (m²)'] for row in st.session_state.polygon_results):,.1f} m²",
+    )
+    summary_right.metric(
+        "Area in shade",
+        f"{sum(row['Shadowed Area (m²)'] for row in st.session_state.polygon_results):,.1f} m²",
+    )
+    st.caption("Select which panel areas to include in the energy and financial estimate.")
 
     df = pd.DataFrame(st.session_state.polygon_results)
     df["Placement Efficiency (%)"] = (
@@ -413,7 +769,7 @@ if st.session_state.polygon_results:
     sum_effective_area = active_polygons["Effective Area (m²)"].sum()
 
     st.markdown("---")
-    st.markdown("### ⚡ Financial & Energy Projections")
+    st.markdown("### ⚡ Energy and cost assumptions")
 
     st.markdown("**Basic Panel & Cost Metrics**")
     # Only 3 simple sliders for the standard user

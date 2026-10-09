@@ -1,4 +1,5 @@
 import osmnx as ox
+from pathlib import Path
 
 # Increase the timeout significantly because a 10km radius is a massive dataset
 ox.settings.timeout = 3000
@@ -15,14 +16,13 @@ try:
     buildings = ox.features_from_point(center_point, tags={"building": True}, dist=radius_meters)
     
     # Save the data to a local file
-    filename = "local_buildings_10km.geojson"
+    filename = Path(__file__).resolve().parent / "local_buildings_10km.geojson"
     
-    # We only need the geometry and height/levels tags to save space
-    columns_to_keep = ['geometry']
-    if 'height' in buildings.columns:
-        columns_to_keep.append('height')
-    if 'building:levels' in buildings.columns:
-        columns_to_keep.append('building:levels')
+    # Keep roof shape, slope, orientation and any other available roof tags.
+    columns_to_keep = [
+        c for c in buildings.columns
+        if c in ("geometry", "height", "building:levels") or c.startswith("roof:")
+    ]
         
     buildings = buildings[columns_to_keep]
     buildings.to_file(filename, driver="GeoJSON")
