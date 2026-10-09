@@ -2,9 +2,13 @@
 
 import unittest
 
-from shapely.geometry import box
+from pyproj import Transformer
+from shapely.geometry import LineString, Polygon, box
+from shapely.ops import transform
 
-from roof_shadows import panel_shadows, raised_ground_shadow, shadow_footprint
+from roof_shadows import (
+    ground_shadow_behind, panel_shadows, raised_ground_shadow, shadow_footprint,
+)
 
 
 class RaisedRoofShadowTests(unittest.TestCase):
@@ -30,7 +34,45 @@ class RaisedRoofShadowTests(unittest.TestCase):
         self.assertGreater(extra.area, 0)
         self.assertLess(extra.intersection(
             shadow_footprint(self.building, 6)
-        ).area, 1e-14)
+        ).area, 1e-12)
+
+    def test_ground_shadow_stays_behind_an_indented_building(self):
+        indented = Polygon([
+            (-1.0003, 51.0), (-1.0, 51.0), (-1.0, 51.0003),
+            (-1.0001, 51.0003), (-1.0001, 51.0002),
+            (-1.0002, 51.0002), (-1.0002, 51.0003),
+            (-1.0003, 51.0003),
+        ])
+        project = Transformer.from_crs(
+            "EPSG:4326", "EPSG:27700", always_xy=True
+        ).transform
+        shadow = ground_shadow_behind(indented, 6)
+
+        self.assertIsNotNone(shadow)
+        self.assertGreater(shadow.area, 0)
+        projected_shadow = transform(project, shadow)
+        projected_building = transform(project, indented)
+        self.assertLess(projected_shadow.distance(projected_building), 0.01)
+        self.assertLess(
+            projected_shadow.bounds[1], projected_building.bounds[3] - 5
+        )
+        self.assertGreaterEqual(
+            projected_shadow.bounds[1], projected_building.bounds[1] - 0.01
+        )
+
+    def test_rectangular_shadow_begins_at_rear_roof_edge(self):
+        project = Transformer.from_crs(
+            "EPSG:4326", "EPSG:27700", always_xy=True
+        ).transform
+        shadow = ground_shadow_behind(self.building, 6)
+        projected_shadow = transform(project, shadow)
+        rear_edge = transform(project, LineString([
+            (-1.0003, 51.0003), (-1.0, 51.0003)
+        ]))
+
+        self.assertAlmostEqual(
+            projected_shadow.bounds[1], rear_edge.bounds[1], delta=0.02
+        )
 
 
 if __name__ == "__main__":

@@ -16,7 +16,10 @@ from uuid import uuid4
 from html import escape
 import geopandas as gpd
 from building_cache import fetch_coverage, load_buildings, save_buildings
-from roof_shadows import panel_shadows, raised_ground_shadow, roof_height, shadow_footprint
+from roof_shadows import (
+    ground_shadow_behind, panel_shadows, raised_ground_shadow,
+    roof_height,
+)
 from case_storage import load_case, save_case, validate_features
 
 warnings.filterwarnings("ignore")
@@ -26,6 +29,7 @@ ox.settings.timeout = 25
 DATA_PATH = Path(__file__).resolve().parent / "local_buildings_10km.geojson"
 BUILDING_CACHE_PATH = Path(__file__).resolve().parent / "cache" / "buildings"
 CASE_PATH = Path(__file__).resolve().parent / "saved_cases"
+SHADOW_MODEL_VERSION = "ground-behind-building-v2"
 CASE_LOCATIONS = [
     ("Cardross Golf Club", "Main Rd, Cardross, Dumbarton G82 5LB", 55.9615, -4.6486),
     ("British Library South West Face", "British Library, Boston Spa, Wetherby LS23 7BQ", 53.91959, -1.32116),
@@ -163,6 +167,16 @@ if "replacing_feature_id" not in st.session_state:
     st.session_state.replacing_feature_id = None
 if "recalculate_on_change" not in st.session_state:
     st.session_state.recalculate_on_change = False
+if st.session_state.get("shadow_model_version") != SHADOW_MODEL_VERSION:
+    if st.session_state.polygon_results is not None:
+        st.session_state.map_layers = None
+        st.session_state.polygon_results = None
+        st.session_state.recalculate_on_change = any(
+            entry["kind"] == "Draw solar panels"
+            for entry in st.session_state.drawn_features
+        )
+        st.session_state.map_epoch += 1
+    st.session_state.shadow_model_version = SHADOW_MODEL_VERSION
 
 
 def remember_drawings(drawings):
@@ -735,7 +749,7 @@ if (calculate_clicked or recalculate_on_change) and not st.session_state.replaci
                         item["support_shape"], item["base_height"],
                     )
                 else:
-                    ground_shadow = shadow_footprint(item["shape"], item["height"])
+                    ground_shadow = ground_shadow_behind(item["shape"], item["height"])
                 if ground_shadow is None:
                     continue
                 visible_shadow = ground_shadow.difference(
