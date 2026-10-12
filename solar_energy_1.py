@@ -891,13 +891,39 @@ if st.session_state.polygon_results:
     st.markdown("### ⚡ Energy and cost assumptions")
 
     st.markdown("**Basic Panel & Cost Metrics**")
-    # Only 3 simple sliders for the standard user
-    col1, col2, col3 = st.columns(3)
+    col1, col2 = st.columns(2)
     with col1:
         efficiency = st.slider(
-            "Panel Efficiency (%)", min_value=10, max_value=40, value=20, step=1
+            "Panel Efficiency (%)",
+            min_value=10,
+            max_value=40,
+            value=20,
+            step=1,
+            help=(
+                "Conversion efficiency of the active solar cells. If using a "
+                "panel datasheet's whole-module efficiency, set solar-cell "
+                "coverage to 100% to avoid counting inactive area twice."
+            ),
         )
     with col2:
+        cell_coverage = st.slider(
+            "Panel area covered by solar cells (%)",
+            min_value=0,
+            max_value=100,
+            value=90,
+            step=1,
+            help=(
+                "Share of the drawn panel area occupied by active solar cells. "
+                "Adjust this for your panel design."
+            ),
+        )
+    st.caption(
+        "Using a whole-panel efficiency from a product datasheet? "
+        "Set solar-cell coverage to 100%."
+    )
+
+    col1, col2 = st.columns(2)
+    with col1:
         grid_price = st.slider(
             "Grid Electricity Price (pence/kWh)",
             min_value=5,
@@ -905,7 +931,7 @@ if st.session_state.polygon_results:
             value=25,
             step=1,
         )
-    with col3:
+    with col2:
         panel_cost_m2 = st.slider(
             "Panel Cost (£/m²)", min_value=100, max_value=700, value=200, step=10
         )
@@ -987,7 +1013,11 @@ if st.session_state.polygon_results:
 
     # --- INVESTOR-GRADE DCF MATH ENGINE ---
     initial_investment = sum_total_area * panel_cost_m2
-    base_annual_energy = sum_effective_area * solar_irradiance * (efficiency / 100.0)
+    net_cell_area = sum_total_area * (cell_coverage / 100.0)
+    effective_cell_area = sum_effective_area * (cell_coverage / 100.0)
+    base_annual_energy = (
+        effective_cell_area * solar_irradiance * (efficiency / 100.0)
+    )
 
     years_list = list(range(0, years + 1))
     cumulative_dcf = [-initial_investment]
@@ -1066,6 +1096,10 @@ if st.session_state.polygon_results:
 
     m4.metric(
         f"{years}-Year Total Energy Produced", f"{total_energy_produced:,.0f} kWh"
+    )
+    st.caption(
+        f"Solar-cell area: {net_cell_area:,.1f} m² · "
+        f"Effective solar-cell area after shading: {effective_cell_area:,.1f} m²"
     )
 
     st.markdown("#### **Overall Financial Results Summary**")
