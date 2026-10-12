@@ -556,9 +556,14 @@ m = folium.Map(
     location=st.session_state.map_center,
     zoom_start=st.session_state.map_zoom,
     tiles=None,
+    max_zoom=22,
 )
 folium.TileLayer(
-    "OpenStreetMap", name="OpenStreetMap", show=base_map == "OpenStreetMap"
+    "OpenStreetMap",
+    name="OpenStreetMap",
+    show=base_map == "OpenStreetMap",
+    max_zoom=22,
+    max_native_zoom=19,
 ).add_to(m)
 
 # Add the Satellite layer, but hide it by default
@@ -568,6 +573,8 @@ folium.TileLayer(
     name="Satellite View",
     show=base_map == "Satellite View",
     control=True,
+    max_zoom=22,
+    max_native_zoom=19,
 ).add_to(m)
 
 # Add the Standard Clean view, but hide it by default
@@ -576,6 +583,8 @@ folium.TileLayer(
     name="Standard Clean View",
     show=base_map == "Standard Clean View",
     control=True,
+    max_zoom=22,
+    max_native_zoom=20,
 ).add_to(m)
 
 
