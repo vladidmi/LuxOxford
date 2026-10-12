@@ -17,7 +17,9 @@ from html import escape
 import geopandas as gpd
 from building_cache import fetch_coverage, load_buildings, save_buildings
 from roof_shadows import (
-    ground_shadow_behind, panel_shadows, raised_ground_shadow,
+    ground_shadow_behind,
+    panel_shadows,
+    raised_ground_shadow,
     roof_height,
 )
 from case_storage import load_case, save_case, saved_case_center, validate_features
@@ -32,10 +34,30 @@ CASE_PATH = Path(__file__).resolve().parent / "saved_cases"
 SHADOW_MODEL_VERSION = "ground-behind-building-v2"
 CASE_LOCATIONS = [
     ("Cardross Golf Club", "Main Rd, Cardross, Dumbarton G82 5LB", 55.9615, -4.6486),
-    ("British Library South West Face", "British Library, Boston Spa, Wetherby LS23 7BQ", 53.9205825, -1.3184845),
-    ("Tongland Power Station", "Tongland Power Station, Dumfries & Galloway DG6 4LT", 54.859668, -4.034442),
-    ("British Library B31", "British Library, Boston Spa, Wetherby LS23 7BQ", 53.9184295, -1.3241365),
-    ("Plymouth Peninsular Dental School", "20 Research Way, Plymouth PL6 8BT", 50.4153595, -4.109285),
+    (
+        "British Library South West Face",
+        "British Library, Boston Spa, Wetherby LS23 7BQ",
+        53.9205825,
+        -1.3184845,
+    ),
+    (
+        "Tongland Power Station",
+        "Tongland Power Station, Dumfries & Galloway DG6 4LT",
+        54.859668,
+        -4.034442,
+    ),
+    (
+        "British Library B31",
+        "British Library, Boston Spa, Wetherby LS23 7BQ",
+        53.9184295,
+        -1.3241365,
+    ),
+    (
+        "Plymouth Peninsular Dental School",
+        "20 Research Way, Plymouth PL6 8BT",
+        50.4153595,
+        -4.109285,
+    ),
 ]
 CASE_BUTTON_LABELS = [
     "Cardross",
@@ -141,7 +163,9 @@ local_buildings_gdf = load_local_buildings(
 # --- UI Setup ---
 st.set_page_config(layout="wide", page_title="Solar Area & Shadow Calculator")
 st.title("☀️ LuxOxford")
-st.caption("Place rooftop solar panels, add raised roof sections, and estimate shading, energy and costs.")
+st.caption(
+    "Place rooftop solar panels, add raised roof sections, and estimate shading, energy and costs."
+)
 
 # --- Initialize Session State ---
 if "map_center" not in st.session_state:
@@ -165,6 +189,10 @@ if "building_data_source" not in st.session_state:
     st.session_state.building_data_source = None
 if "replacing_feature_id" not in st.session_state:
     st.session_state.replacing_feature_id = None
+if "selected_edit_feature_id" not in st.session_state:
+    st.session_state.selected_edit_feature_id = None
+if "map_edit_selection" not in st.session_state:
+    st.session_state.map_edit_selection = None
 if "recalculate_on_change" not in st.session_state:
     st.session_state.recalculate_on_change = False
 if st.session_state.get("shadow_model_version") != SHADOW_MODEL_VERSION:
@@ -191,8 +219,12 @@ def remember_drawings(drawings):
             continue
         replacing_id = st.session_state.replacing_feature_id
         replacement = next(
-            (entry for entry in st.session_state.drawn_features
-             if entry["id"] == replacing_id), None
+            (
+                entry
+                for entry in st.session_state.drawn_features
+                if entry["id"] == replacing_id
+            ),
+            None,
         )
         if replacement is not None:
             replacement["geometry"] = geometry
@@ -202,18 +234,49 @@ def remember_drawings(drawings):
             st.session_state.replacing_feature_id = None
             st.session_state.map_epoch += 1
         else:
-            st.session_state.drawn_features.append({
-                "id": uuid4().hex,
-                "geometry": geometry,
-                "geometry_key": geometry_key,
-                "kind": st.session_state.drawing_mode,
-                "extra_height": st.session_state.higher_roof_height,
-            })
+            st.session_state.drawn_features.append(
+                {
+                    "id": uuid4().hex,
+                    "geometry": geometry,
+                    "geometry_key": geometry_key,
+                    "kind": st.session_state.drawing_mode,
+                    "extra_height": st.session_state.higher_roof_height,
+                }
+            )
         known.add(geometry_key)
         added = True
     if added:
         invalidate_calculation()
     return added
+
+
+def remember_vertex_edit(drawings, feature_id):
+    """Apply an edited Leaflet polygon to the saved feature with the same ID."""
+    if not drawings or len(drawings) != 1 or not feature_id:
+        return False
+    entry = next(
+        (item for item in st.session_state.drawn_features if item["id"] == feature_id),
+        None,
+    )
+    if entry is None:
+        return False
+    geometry = drawings[0].get("geometry", {})
+    if geometry.get("type") != "Polygon":
+        return False
+    polygon = shape(geometry)
+    if polygon.is_empty or not polygon.is_valid or polygon.area <= 0:
+        st.warning("That edit would make the polygon invalid. Adjust its vertices and save again.")
+        return False
+    geometry_key = json.dumps(geometry, sort_keys=True)
+    if geometry_key == entry["geometry_key"]:
+        return False
+    entry["geometry"] = geometry
+    entry["geometry_key"] = geometry_key
+    if entry["kind"] == "Draw solar panels":
+        entry["area_override"] = None
+    invalidate_calculation()
+    st.session_state.map_epoch += 1
+    return True
 
 
 def case_file(case_name):
@@ -223,7 +286,10 @@ def case_file(case_name):
 
 def save_current_case():
     if st.session_state.selected_case:
-        save_case(case_file(st.session_state.selected_case[0]), st.session_state.drawn_features)
+        save_case(
+            case_file(st.session_state.selected_case[0]),
+            st.session_state.drawn_features,
+        )
 
 
 def invalidate_calculation():
@@ -239,8 +305,7 @@ def invalidate_calculation():
 
 
 panel_count = sum(
-    entry["kind"] == "Draw solar panels"
-    for entry in st.session_state.drawn_features
+    entry["kind"] == "Draw solar panels" for entry in st.session_state.drawn_features
 )
 roof_count = len(st.session_state.drawn_features) - panel_count
 
@@ -252,8 +317,12 @@ with controls_column:
         zip(CASE_LOCATIONS, CASE_BUTTON_LABELS)
     ):
         with case_columns[index % 2]:
-            if st.button(button_label, key=f"case_{case_name}",
-                         use_container_width=True, help=f"{case_name} · {address}"):
+            if st.button(
+                button_label,
+                key=f"case_{case_name}",
+                use_container_width=True,
+                help=f"{case_name} · {address}",
+            ):
                 try:
                     save_current_case()
                     saved_features = load_case(case_file(case_name))
@@ -266,6 +335,7 @@ with controls_column:
                 st.session_state.map_zoom = 19
                 st.session_state.selected_case = (case_name, address)
                 st.session_state.replacing_feature_id = None
+                st.session_state.selected_edit_feature_id = None
                 st.session_state.map_layers = None
                 st.session_state.polygon_results = None
                 st.session_state.building_data_source = None
@@ -281,26 +351,78 @@ with controls_column:
         st.caption("Choose a case or move the map to your own building.")
 
     base_map = st.selectbox(
-        "Map view", ["OpenStreetMap", "Satellite View", "Standard Clean View"],
+        "Map view",
+        ["OpenStreetMap", "Satellite View", "Standard Clean View"],
         key="base_map_view",
     )
 
-    st.markdown("#### 2. Draw on the map")
-    mode = st.radio("Drawing mode", ["Draw solar panels", "Draw higher roof"],
-                    key="drawing_mode")
+    st.markdown("#### 2. Draw or edit on the map")
+    mode = st.radio(
+        "Map mode",
+        ["Draw solar panels", "Draw higher roof", "Edit vertices"],
+        key="drawing_mode",
+    )
+    if mode == "Edit vertices":
+        st.session_state.replacing_feature_id = None
     if mode == "Draw higher roof":
-        st.number_input("Height above the main roof (m)", min_value=0.1,
-                        max_value=100.0, value=3.0, step=0.5,
-                        key="higher_roof_height")
+        st.number_input(
+            "Height above the main roof (m)",
+            min_value=0.1,
+            max_value=100.0,
+            value=3.0,
+            step=0.5,
+            key="higher_roof_height",
+        )
     elif "higher_roof_height" not in st.session_state:
         st.session_state.higher_roof_height = 3.0
+    if mode == "Edit vertices":
+        editable = []
+        panel_number = roof_number = 0
+        for entry in st.session_state.drawn_features:
+            if entry["kind"] == "Draw solar panels":
+                panel_number += 1
+                label = f"Panel area {panel_number}"
+            else:
+                roof_number += 1
+                label = f"Higher roof {roof_number}"
+            if entry["geometry"]["type"] == "Polygon":
+                editable.append((entry["id"], label))
+        names = dict(editable)
+        if editable:
+            if st.session_state.selected_edit_feature_id not in names:
+                st.session_state.selected_edit_feature_id = editable[0][0]
+            st.selectbox(
+                "Polygon to edit",
+                [feature_id for feature_id, _ in editable],
+                format_func=lambda feature_id: names[feature_id],
+                key="selected_edit_feature_id",
+            )
+            st.caption(
+                "Click the pencil on the map, drag corners to move them, drag a midpoint "
+                "to add a corner, or click a corner to remove it. Click Save in the map toolbar. "
+                "Editing a panel resets its custom area."
+            )
+        else:
+            st.info("Draw a polygon first, then return here to edit its vertices.")
+    active_edit_id = (
+        st.session_state.selected_edit_feature_id if mode == "Edit vertices" else None
+    )
+    edit_selection = (mode, active_edit_id)
+    if st.session_state.map_edit_selection != edit_selection:
+        st.session_state.map_edit_selection = edit_selection
+        st.session_state.map_epoch += 1
     calculate_clicked = st.button(
         "Calculate solar energy", type="primary", use_container_width=True
     )
-    st.caption(f"Drawn: {panel_count} panel area(s) · {roof_count} higher roof section(s)")
+    st.caption(
+        f"Drawn: {panel_count} panel area(s) · {roof_count} higher roof section(s)"
+    )
     if st.session_state.drawn_features:
         with st.expander("Manage saved polygons"):
-            st.caption("Replace redraws one shape. Roof height changes update shading immediately.")
+            st.caption(
+                "Edit vertices in the map mode above, or switch to a draw mode to replace a shape. "
+                "Roof height changes update shading immediately."
+            )
             panel_number = roof_number = 0
             for entry in list(st.session_state.drawn_features):
                 feature_id = entry["id"]
@@ -315,8 +437,10 @@ with controls_column:
                     if entry["kind"] == "Draw higher roof":
                         height = st.number_input(
                             f"{label}: height above main roof (m)",
-                            min_value=0.1, max_value=100.0,
-                            value=float(entry["extra_height"]), step=0.5,
+                            min_value=0.1,
+                            max_value=100.0,
+                            value=float(entry["extra_height"]),
+                            step=0.5,
                             key=f"roof_height_{feature_id}",
                         )
                         if height != entry["extra_height"]:
@@ -340,7 +464,9 @@ with controls_column:
                             area = st.number_input(
                                 f"Area (m²) — drawn: {measured:.1f}",
                                 min_value=0.01,
-                                value=max(0.01, float(entry.get("area_override") or measured)),
+                                value=max(
+                                    0.01, float(entry.get("area_override") or measured)
+                                ),
                             )
                             if st.form_submit_button("Apply area"):
                                 entry["area_override"] = area if override else None
@@ -353,25 +479,37 @@ with controls_column:
                                 st.rerun()
                     edit_column, delete_column = st.columns(2)
                     with edit_column:
-                        if st.button("Replace shape", key=f"replace_{feature_id}",
-                                     use_container_width=True):
+                        if st.button(
+                            "Replace shape",
+                            key=f"replace_{feature_id}",
+                            use_container_width=True,
+                            disabled=mode == "Edit vertices",
+                        ):
                             st.session_state.replacing_feature_id = feature_id
                             st.session_state.map_epoch += 1
                             st.rerun()
                     with delete_column:
-                        if st.button("Delete", key=f"delete_{feature_id}",
-                                     use_container_width=True):
+                        if st.button(
+                            "Delete",
+                            key=f"delete_{feature_id}",
+                            use_container_width=True,
+                        ):
                             st.session_state.drawn_features = [
-                                item for item in st.session_state.drawn_features
+                                item
+                                for item in st.session_state.drawn_features
                                 if item["id"] != feature_id
                             ]
                             st.session_state.replacing_feature_id = None
+                            if feature_id == st.session_state.selected_edit_feature_id:
+                                st.session_state.selected_edit_feature_id = None
                             invalidate_calculation()
                             st.session_state.map_epoch += 1
                             try:
                                 save_current_case()
                             except (OSError, ValueError) as exc:
-                                st.error(f"Polygon deleted in this session but could not be saved: {exc}")
+                                st.error(
+                                    f"Polygon deleted in this session but could not be saved: {exc}"
+                                )
                                 st.stop()
                             st.rerun()
             if st.session_state.replacing_feature_id:
@@ -379,18 +517,27 @@ with controls_column:
                     st.session_state.replacing_feature_id = None
                     st.session_state.map_epoch += 1
                     st.rerun()
-    if st.button("Save case drawings", disabled=not st.session_state.selected_case,
-                 use_container_width=True):
+    if st.button(
+        "Save case drawings",
+        disabled=not st.session_state.selected_case,
+        use_container_width=True,
+    ):
         try:
             save_current_case()
             st.success("Case drawings saved on this computer.")
         except (OSError, ValueError) as exc:
             st.error(f"Could not save case: {exc}")
-    st.caption("New drawings and edits save automatically for the selected case. Case buttons restore them next time.")
-    if st.button("Clear drawings", use_container_width=True,
-                 disabled=not st.session_state.drawn_features):
+    st.caption(
+        "New drawings and edits save automatically for the selected case. Case buttons restore them next time."
+    )
+    if st.button(
+        "Clear drawings",
+        use_container_width=True,
+        disabled=not st.session_state.drawn_features,
+    ):
         st.session_state.drawn_features = []
         st.session_state.replacing_feature_id = None
+        st.session_state.selected_edit_feature_id = None
         st.session_state.recalculate_on_change = False
         st.session_state.map_layers = None
         st.session_state.polygon_results = None
@@ -406,7 +553,9 @@ with controls_column:
 # --- Map Layout Preserver ---
 # Keep the selected base map visible across Streamlit reruns.
 m = folium.Map(
-    location=st.session_state.map_center, zoom_start=st.session_state.map_zoom, tiles=None
+    location=st.session_state.map_center,
+    zoom_start=st.session_state.map_zoom,
+    tiles=None,
 )
 folium.TileLayer(
     "OpenStreetMap", name="OpenStreetMap", show=base_map == "OpenStreetMap"
@@ -457,7 +606,9 @@ if st.session_state.map_layers:
             f"<br>{escape(key)}: {escape(str(value))}"
             for key, value in sorted(roof_tags.items())
         )
-        building_popup = height_label + (roof_details or "<br>Roof information: Not mapped")
+        building_popup = height_label + (
+            roof_details or "<br>Roof information: Not mapped"
+        )
         folium.GeoJson(
             b_dict["geom"],
             style_function=lambda x: {
@@ -473,24 +624,34 @@ if st.session_state.map_layers:
 
 fg_panels = folium.FeatureGroup(name="Solar panel areas", show=True)
 panel_geometries = (
-    st.session_state.map_layers["targets"] if st.session_state.map_layers
-    else [entry["geometry"] for entry in st.session_state.drawn_features
-          if entry["kind"] == "Draw solar panels"]
+    st.session_state.map_layers["targets"]
+    if st.session_state.map_layers
+    else [
+        entry["geometry"]
+        for entry in st.session_state.drawn_features
+        if entry["kind"] == "Draw solar panels"
+    ]
 )
 panel_entries = [
-    entry for entry in st.session_state.drawn_features
+    entry
+    for entry in st.session_state.drawn_features
     if entry["kind"] == "Draw solar panels"
 ]
 for panel_index, t_geom in enumerate(panel_geometries, start=1):
     is_replacing = (
         panel_index <= len(panel_entries)
-        and panel_entries[panel_index - 1]["id"] == st.session_state.replacing_feature_id
+        and panel_entries[panel_index - 1]["id"]
+        == st.session_state.replacing_feature_id
     )
+    if panel_index <= len(panel_entries) and panel_entries[panel_index - 1]["id"] == active_edit_id:
+        continue
     folium.GeoJson(
         t_geom,
         style_function=lambda x, selected=is_replacing: {
-            "color": "#dc2626" if selected else "#b45309", "weight": 4 if selected else 3,
-            "fillColor": "#f59e0b", "fillOpacity": 0.72,
+            "color": "#dc2626" if selected else "#b45309",
+            "weight": 4 if selected else 3,
+            "fillColor": "#f59e0b",
+            "fillOpacity": 0.72,
         },
         tooltip=f"Solar panel area {panel_index}",
     ).add_to(fg_panels)
@@ -502,13 +663,16 @@ for entry in st.session_state.drawn_features:
     if entry["kind"] != "Draw higher roof":
         continue
     roof_number += 1
+    if entry["id"] == active_edit_id:
+        continue
     is_replacing = entry["id"] == st.session_state.replacing_feature_id
     folium.GeoJson(
         entry["geometry"],
         style_function=lambda x, selected=is_replacing: {
             "color": "#dc2626" if selected else "#6b21a8",
             "weight": 4 if selected else 3,
-            "fillColor": "#a855f7", "fillOpacity": 0.62,
+            "fillColor": "#a855f7",
+            "fillOpacity": 0.62,
         },
         tooltip=f"Raised roof {roof_number}: +{entry['extra_height']:.1f} m above main roof",
     ).add_to(fg_raised)
@@ -520,8 +684,10 @@ if st.session_state.map_layers:
         folium.GeoJson(
             s_geom,
             style_function=lambda x: {
-                "color": "#111827", "weight": 1,
-                "fillColor": "#111827", "fillOpacity": 0.76,
+                "color": "#111827",
+                "weight": 1,
+                "fillColor": "#111827",
+                "fillOpacity": 0.76,
             },
             tooltip="Panel area in shade",
         ).add_to(fg_shaded)
@@ -536,49 +702,111 @@ if st.session_state.map_layers:
                 html=f"""<div style="font-family: Arial; font-size: 18pt; font-weight: bold; color: white;
                             text-shadow: 2px 2px 4px #000000, -1px -1px 2px #000000; text-align: center;">
                             {idx + 1}</div>""",
-                icon_size=(30, 30), icon_anchor=(15, 15),
+                icon_size=(30, 30),
+                icon_anchor=(15, 15),
             ),
         ).add_to(fg_labels)
     fg_labels.add_to(m)
 
+edit_entry = next(
+    (entry for entry in st.session_state.drawn_features if entry["id"] == active_edit_id),
+    None,
+)
+editable_group = None
+if edit_entry is not None:
+    editable_group = folium.FeatureGroup(name="Selected polygon to edit", show=True)
+    rings = [
+        [(latitude, longitude) for longitude, latitude in ring[:-1]]
+        for ring in edit_entry["geometry"]["coordinates"]
+    ]
+    folium.Polygon(
+        locations=rings[0] if len(rings) == 1 else rings,
+        color="#dc2626",
+        weight=4,
+        fill_color="#f59e0b" if edit_entry["kind"] == "Draw solar panels" else "#a855f7",
+        fill_opacity=0.72,
+        tooltip="Selected polygon: click the pencil to edit vertices",
+    ).add_to(editable_group)
+    editable_group.add_to(m)
+
 draw = Draw(
+    feature_group=editable_group,
     draw_options={
         "polyline": False,
         "rectangle": False,
         "circle": False,
         "marker": False,
         "circlemarker": False,
-        "polygon": True,
+        "polygon": mode != "Edit vertices",
     },
-    edit_options={"edit": False, "remove": False},
+    edit_options={
+        "edit": {"selectedPathOptions": {"maintainColor": True}} if edit_entry else False,
+        "remove": False,
+        "poly": {"allowIntersection": False},
+    },
+    show_geometry_on_click=False,
 )
 draw.add_to(m)
 folium.LayerControl(position="topright").add_to(m)
 
 with map_column:
     if st.session_state.replacing_feature_id:
-        st.warning("Replacing the red-outlined polygon: use the map's polygon tool to draw its new shape, or cancel replacement.")
+        st.warning(
+            "Replacing the red-outlined polygon: use the map's polygon tool to draw its new shape, or cancel replacement."
+        )
+    elif mode == "Edit vertices" and edit_entry is not None:
+        st.info("Edit the red-outlined polygon with the pencil icon, then click Save in the map toolbar.")
     elif st.session_state.polygon_results:
-        st.success("Calculation complete. Review the shading results below the map, then adjust the energy and cost assumptions.")
+        st.success(
+            "Calculation complete. Review the shading results below the map, then adjust the energy and cost assumptions."
+        )
     elif panel_count:
-        st.info("Next: add any higher roof sections, then click **Calculate solar energy**. Each raised section needs its height above the main roof.")
+        st.info(
+            "Next: add any higher roof sections, then click **Calculate solar energy**. Each raised section needs its height above the main roof."
+        )
     elif mode == "Draw higher roof":
-        st.info("Draw the raised roof section with the polygon icon at the top left of the map. Then switch to **Draw solar panels** and mark the panel area.")
+        st.info(
+            "Draw the raised roof section with the polygon icon at the top left of the map. Then switch to **Draw solar panels** and mark the panel area."
+        )
+    elif mode == "Edit vertices":
+        st.info("Draw a polygon first, then select it in **Edit vertices** mode.")
     else:
-        st.info("Next: draw a solar panel area. Click the polygon icon at the top left of the map, mark the roof corners, then click the first corner to finish.")
+        st.info(
+            "Next: draw a solar panel area. Click the polygon icon at the top left of the map, mark the roof corners, then click the first corner to finish."
+        )
     output = st_folium(
-        m, height=500, use_container_width=True,
+        m,
+        height=500,
+        use_container_width=True,
         key=f"main_map_{st.session_state.map_epoch}",
-        returned_objects=["all_drawings"]
+        returned_objects=(
+            ["all_drawings", "center", "zoom"]
+            if mode == "Edit vertices"
+            else ["all_drawings"]
+        ),
     )
-if remember_drawings(output.get("all_drawings")):
+if mode == "Edit vertices":
+    center = output.get("center")
+    zoom = output.get("zoom")
+    if isinstance(center, dict) and {"lat", "lng"} <= center.keys():
+        st.session_state.map_center = [center["lat"], center["lng"]]
+    if isinstance(zoom, (int, float)):
+        st.session_state.map_zoom = zoom
+changed = (
+    remember_vertex_edit(output.get("all_drawings"), active_edit_id)
+    if mode == "Edit vertices"
+    else remember_drawings(output.get("all_drawings"))
+)
+if changed:
     try:
         save_current_case()
     except (OSError, ValueError) as exc:
         st.error(f"Drawings kept in this session but could not be saved: {exc}")
         st.stop()
     st.rerun()
-st.caption("Map key: orange = panels · purple = higher roof · blue outline = mapped building · grey = building shadow on the ground · dark area on orange = panel shade.")
+st.caption(
+    "Map key: orange = panels · purple = higher roof · blue outline = mapped building · grey = building shadow on the ground · dark area on orange = panel shade."
+)
 if st.session_state.map_layers:
     st.caption(
         "Hover over or click a blue building to see its height. Heights use mapped "
@@ -590,7 +818,9 @@ if st.session_state.map_layers:
 # --- Calculation Trigger ---
 recalculate_on_change = st.session_state.recalculate_on_change
 st.session_state.recalculate_on_change = False
-if (calculate_clicked or recalculate_on_change) and not st.session_state.replacing_feature_id:
+if (
+    calculate_clicked or recalculate_on_change
+) and not st.session_state.replacing_feature_id:
     all_drawings = st.session_state.drawn_features
 
     if not any(d["kind"] == "Draw solar panels" for d in all_drawings):
@@ -614,7 +844,9 @@ if (calculate_clicked or recalculate_on_change) and not st.session_state.replaci
                     if geom.is_empty:
                         continue
                     if d["kind"] == "Draw higher roof":
-                        higher_roofs.append({"shape": geom, "extra_height": d["extra_height"]})
+                        higher_roofs.append(
+                            {"shape": geom, "extra_height": d["extra_height"]}
+                        )
                     else:
                         target_polygons.append(geom)
                         target_overrides.append(d.get("area_override"))
@@ -669,13 +901,17 @@ if (calculate_clicked or recalculate_on_change) and not st.session_state.replaci
                 except Exception as e:
                     status_text.empty()
                     st.error(str(e))
-                    st.info("Calculation stopped because building and shadow data are unavailable.")
+                    st.info(
+                        "Calculation stopped because building and shadow data are unavailable."
+                    )
                     st.stop()
                 try:
                     save_buildings(coverage, downloaded, BUILDING_CACHE_PATH)
                     st.session_state.building_data_source = "new download saved locally"
                 except OSError as exc:
-                    st.warning(f"Building data was downloaded but could not be saved: {exc}")
+                    st.warning(
+                        f"Building data was downloaded but could not be saved: {exc}"
+                    )
                     st.session_state.building_data_source = "new download (not saved)"
                 buildings = downloaded.loc[
                     downloaded.geometry.intersects(buffered_area)
@@ -728,27 +964,38 @@ if (calculate_clicked or recalculate_on_change) and not st.session_state.replaci
             for roof in higher_roofs:
                 support = max(
                     building_shapes,
-                    key=lambda building: roof["shape"].intersection(building["shape"]).area,
+                    key=lambda building: roof["shape"]
+                    .intersection(building["shape"])
+                    .area,
                     default=None,
                 )
-                if support is not None and roof["shape"].intersection(support["shape"]).area == 0:
+                if (
+                    support is not None
+                    and roof["shape"].intersection(support["shape"]).area == 0
+                ):
                     support = None
                 base_height = support["height"] if support is not None else 6.0
-                raised_shapes.append({
-                    "shape": roof["shape"],
-                    "height": base_height + roof["extra_height"],
-                    "extra_height": roof["extra_height"],
-                    "support_shape": support["shape"] if support is not None else None,
-                    "base_height": base_height,
-                })
+                raised_shapes.append(
+                    {
+                        "shape": roof["shape"],
+                        "height": base_height + roof["extra_height"],
+                        "extra_height": roof["extra_height"],
+                        "support_shape": (
+                            support["shape"] if support is not None else None
+                        ),
+                        "base_height": base_height,
+                    }
+                )
 
             # The main building casts its own ground shadow. A raised part adds
             # ground shade only when its roof-level shadow clears the roof edge.
             for item in building_shapes + raised_shapes:
                 if "extra_height" in item:
                     ground_shadow = raised_ground_shadow(
-                        item["shape"], item["extra_height"],
-                        item["support_shape"], item["base_height"],
+                        item["shape"],
+                        item["extra_height"],
+                        item["support_shape"],
+                        item["base_height"],
                     )
                 else:
                     ground_shadow = ground_shadow_behind(item["shape"], item["height"])
@@ -761,13 +1008,15 @@ if (calculate_clicked or recalculate_on_change) and not st.session_state.replaci
                     continue
                 source = (
                     f"Higher roof (+{item['extra_height']:.1f} m)"
-                    if "extra_height" in item else
-                    f"Mapped building ({item['height']:.1f} m)"
+                    if "extra_height" in item
+                    else f"Mapped building ({item['height']:.1f} m)"
                 )
-                shadow_paths.append({
-                    "geom": mapping(visible_shadow),
-                    "label": f"Ground shadow from {source}",
-                })
+                shadow_paths.append(
+                    {
+                        "geom": mapping(visible_shadow),
+                        "label": f"Ground shadow from {source}",
+                    }
+                )
 
             # 4. Math and Intersections
             status_text.info("🧮 Step 4/4: Computing targeted intersections...")
@@ -834,7 +1083,9 @@ if st.session_state.polygon_results:
         "Area in shade",
         f"{sum(row['Shadowed Area (m²)'] for row in st.session_state.polygon_results):,.1f} m²",
     )
-    st.caption("Select which panel areas to include in the energy and financial estimate.")
+    st.caption(
+        "Select which panel areas to include in the energy and financial estimate."
+    )
 
     df = pd.DataFrame(st.session_state.polygon_results)
     df["Placement Efficiency (%)"] = (
@@ -912,7 +1163,7 @@ if st.session_state.polygon_results:
             "Panel area covered by solar cells (%)",
             min_value=0,
             max_value=100,
-            value=90,
+            value=100,
             step=1,
             help=(
                 "Share of the drawn panel area occupied by active solar cells. "
@@ -1017,9 +1268,7 @@ if st.session_state.polygon_results:
     initial_investment = sum_total_area * panel_cost_m2
     net_cell_area = sum_total_area * (cell_coverage / 100.0)
     effective_cell_area = sum_effective_area * (cell_coverage / 100.0)
-    base_annual_energy = (
-        effective_cell_area * solar_irradiance * (efficiency / 100.0)
-    )
+    base_annual_energy = effective_cell_area * solar_irradiance * (efficiency / 100.0)
 
     years_list = list(range(0, years + 1))
     cumulative_dcf = [-initial_investment]
