@@ -1,5 +1,6 @@
 import streamlit as st
 import folium
+from branca.element import MacroElement, Template
 from folium.plugins import Draw
 from streamlit_folium import st_folium
 import osmnx as ox
@@ -183,6 +184,8 @@ if "drawing_mode" not in st.session_state:
     st.session_state.drawing_mode = "Draw solar panels"
 if "map_epoch" not in st.session_state:
     st.session_state.map_epoch = 0
+if "map_view_token" not in st.session_state:
+    st.session_state.map_view_token = uuid4().hex
 if "selected_case" not in st.session_state:
     st.session_state.selected_case = None
 if "building_data_source" not in st.session_state:
@@ -333,6 +336,7 @@ with controls_column:
                     saved_features, (latitude, longitude)
                 )
                 st.session_state.map_zoom = 19
+                st.session_state.map_view_token = uuid4().hex
                 st.session_state.selected_case = (case_name, address)
                 st.session_state.replacing_feature_id = None
                 st.session_state.selected_edit_feature_id = None
@@ -758,6 +762,46 @@ draw = Draw(
 draw.add_to(m)
 folium.LayerControl(position="topright").add_to(m)
 
+# Keep the live Leaflet view in this browser tab. Returning center/zoom from
+# st_folium reruns Streamlit on every pan or zoom and interrupts vertex editing.
+view_script = MacroElement()
+view_script.view_token_json = json.dumps(st.session_state.map_view_token)
+view_script._template = Template(
+    """
+    {% macro script(this, kwargs) %}
+        (function () {
+            var map = {{ this._parent.get_name() }};
+            var storageKey = "luxoxford-map-view";
+            var viewToken = {{ this.view_token_json }};
+            try {
+                var previous = JSON.parse(sessionStorage.getItem(storageKey));
+                if (previous && previous.token === viewToken &&
+                    Number.isFinite(previous.lat) && Number.isFinite(previous.lng) &&
+                    Number.isFinite(previous.zoom)) {
+                    map.setView([previous.lat, previous.lng], previous.zoom, {animate: false});
+                }
+            } catch (error) {
+                // Storage can be unavailable in restricted browser contexts.
+            }
+            function saveView() {
+                try {
+                    var center = map.getCenter();
+                    sessionStorage.setItem(storageKey, JSON.stringify({
+                        token: viewToken, lat: center.lat, lng: center.lng,
+                        zoom: map.getZoom()
+                    }));
+                } catch (error) {
+                    // The map remains usable even without browser storage.
+                }
+            }
+            map.on("moveend", saveView);
+            saveView();
+        })();
+    {% endmacro %}
+    """
+)
+view_script.add_to(m)
+
 with map_column:
     if st.session_state.replacing_feature_id:
         st.warning(
@@ -788,19 +832,8 @@ with map_column:
         height=500,
         use_container_width=True,
         key=f"main_map_{st.session_state.map_epoch}",
-        returned_objects=(
-            ["all_drawings", "center", "zoom"]
-            if mode == "Edit vertices"
-            else ["all_drawings"]
-        ),
+        returned_objects=["all_drawings"],
     )
-if mode == "Edit vertices":
-    center = output.get("center")
-    zoom = output.get("zoom")
-    if isinstance(center, dict) and {"lat", "lng"} <= center.keys():
-        st.session_state.map_center = [center["lat"], center["lng"]]
-    if isinstance(zoom, (int, float)):
-        st.session_state.map_zoom = zoom
 changed = (
     remember_vertex_edit(output.get("all_drawings"), active_edit_id)
     if mode == "Edit vertices"
