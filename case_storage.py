@@ -7,6 +7,26 @@ from pathlib import Path
 import tempfile
 from uuid import uuid4
 
+from shapely.geometry import shape
+
+
+def saved_case_center(features, fallback):
+    """Center a saved view on its panel drawings, or on its raised roofs."""
+    panels = [entry for entry in features if entry["kind"] == "Draw solar panels"]
+    drawings = panels or features
+    bounds = []
+    for entry in drawings:
+        geometry = shape(entry["geometry"])
+        extent = geometry.bounds
+        if not geometry.is_empty and all(math.isfinite(value) for value in extent):
+            bounds.append(extent)
+    if not bounds:
+        return list(fallback)
+    return [
+        (min(bound[1] for bound in bounds) + max(bound[3] for bound in bounds)) / 2,
+        (min(bound[0] for bound in bounds) + max(bound[2] for bound in bounds)) / 2,
+    ]
+
 
 def validate_features(features):
     if not isinstance(features, list):

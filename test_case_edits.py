@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from case_storage import load_case, save_case
+from case_storage import load_case, save_case, saved_case_center
 
 
 def drawings():
@@ -20,6 +20,22 @@ def drawings():
 
 
 class CaseTests(unittest.TestCase):
+    def test_saved_views_center_on_their_panel_drawings(self):
+        expected = {
+            2: (53.9205825, -1.3184845),
+            4: (53.9184295, -1.3241365),
+            5: (50.4153595, -4.109285),
+        }
+        for index, position in expected.items():
+            with self.subTest(case=index):
+                features = load_case(
+                    Path(__file__).parent / "saved_cases" / f"case_{index}.json"
+                )
+                center = saved_case_center(features, (0, 0))
+                self.assertAlmostEqual(center[0], position[0])
+                self.assertAlmostEqual(center[1], position[1])
+        self.assertEqual(saved_case_center([], (51.0, -1.0)), [51.0, -1.0])
+
     def test_independent_cases_and_invalid_save(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as folder:
             for index in range(5):

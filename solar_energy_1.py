@@ -20,7 +20,7 @@ from roof_shadows import (
     ground_shadow_behind, panel_shadows, raised_ground_shadow,
     roof_height,
 )
-from case_storage import load_case, save_case, validate_features
+from case_storage import load_case, save_case, saved_case_center, validate_features
 
 warnings.filterwarnings("ignore")
 
@@ -32,10 +32,10 @@ CASE_PATH = Path(__file__).resolve().parent / "saved_cases"
 SHADOW_MODEL_VERSION = "ground-behind-building-v2"
 CASE_LOCATIONS = [
     ("Cardross Golf Club", "Main Rd, Cardross, Dumbarton G82 5LB", 55.9615, -4.6486),
-    ("British Library South West Face", "British Library, Boston Spa, Wetherby LS23 7BQ", 53.91959, -1.32116),
+    ("British Library South West Face", "British Library, Boston Spa, Wetherby LS23 7BQ", 53.9205825, -1.3184845),
     ("Tongland Power Station", "Tongland Power Station, Dumfries & Galloway DG6 4LT", 54.859668, -4.034442),
-    ("British Library B31", "British Library, Boston Spa, Wetherby LS23 7BQ", 53.91959, -1.32116),
-    ("Plymouth Peninsular Dental School", "20 Research Way, Plymouth PL6 8BT", 50.417855, -4.110203),
+    ("British Library B31", "British Library, Boston Spa, Wetherby LS23 7BQ", 53.9184295, -1.3241365),
+    ("Plymouth Peninsular Dental School", "20 Research Way, Plymouth PL6 8BT", 50.4153595, -4.109285),
 ]
 CASE_BUTTON_LABELS = [
     "Cardross",
@@ -260,7 +260,9 @@ with controls_column:
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     st.error(f"Could not switch saved cases: {exc}")
                     st.stop()
-                st.session_state.map_center = [latitude, longitude]
+                st.session_state.map_center = saved_case_center(
+                    saved_features, (latitude, longitude)
+                )
                 st.session_state.map_zoom = 19
                 st.session_state.selected_case = (case_name, address)
                 st.session_state.replacing_feature_id = None
