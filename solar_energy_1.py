@@ -796,6 +796,18 @@ view_script._template = Template(
             }
             map.on("moveend", saveView);
             saveView();
+
+            // A wheel-button press starts browser auto-scroll on Windows.
+            // Cancel that default action over the map without affecting wheel zoom.
+            function preventMiddleClick(event) {
+                if (event.button === 1) {
+                    event.preventDefault();
+                }
+            }
+            var mapContainer = map.getContainer();
+            mapContainer.addEventListener("pointerdown", preventMiddleClick, true);
+            mapContainer.addEventListener("mousedown", preventMiddleClick, true);
+            mapContainer.addEventListener("auxclick", preventMiddleClick, true);
         })();
     {% endmacro %}
     """
