@@ -102,6 +102,66 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(len(app.session_state["drawn_features"]), 1)
             self.assertEqual(app.session_state["drawn_features"][0]["kind"], "Draw higher roof")
 
+    def test_vertex_edits_move_add_and_remove_points(self):
+        from streamlit.testing.v1 import AppTest
+
+        with patch("streamlit_folium.st_folium", return_value={}) as map_component, patch(
+            "case_storage.save_case"
+        ) as saved_case:
+            app = AppTest.from_file(str(Path(__file__).with_name("solar_energy_1.py")), default_timeout=60)
+            app.session_state["drawn_features"] = drawings()
+            app.session_state["drawing_mode"] = "Edit vertices"
+            app.session_state["selected_case"] = ("Cardross Golf Club", "Main Rd, Cardross")
+            app.run()
+            self.assertFalse(app.exception)
+            selected = app.session_state["selected_edit_feature_id"]
+            self.assertEqual(selected, app.session_state["drawn_features"][0]["id"])
+            leaflet_map = map_component.call_args.args[0]
+            controls = [child for child in leaflet_map._children.values() if child.__class__.__name__ == "Draw"]
+            self.assertEqual(len(controls), 1)
+            self.assertIsInstance(controls[0].edit_options["edit"], dict)
+            self.assertTrue(controls[0].edit_options["edit"]["selectedPathOptions"]["maintainColor"])
+            self.assertFalse(controls[0].draw_options["polygon"])
+            self.assertEqual(len(controls[0].feature_group._children), 1)
+            rendered_map = leaflet_map.get_root().render()
+            self.assertIn("L.Control.Draw", rendered_map)
+            self.assertIn("allowIntersection", rendered_map)
+
+            original_roof = app.session_state["drawn_features"][1]["geometry"]
+            moved = {"type": "Polygon", "coordinates": [[
+                [-1.2199, 51.7639], [-1.2196, 51.7639], [-1.2197, 51.7640],
+                [-1.2199, 51.7640], [-1.2199, 51.7639],
+            ]]}
+            added = {"type": "Polygon", "coordinates": [[
+                [-1.2199, 51.7639], [-1.21975, 51.76389], [-1.2196, 51.7639],
+                [-1.2197, 51.7640], [-1.2199, 51.7640], [-1.2199, 51.7639],
+            ]]}
+            for geometry in (moved, added, moved):
+                map_component.return_value = {
+                    "all_drawings": [{"geometry": geometry}],
+                    "center": {"lat": 51.76395, "lng": -1.21975},
+                    "zoom": 21,
+                }
+                app.run()
+                self.assertFalse(app.exception)
+                self.assertEqual(app.session_state["drawn_features"][0]["id"], selected)
+                self.assertEqual(app.session_state["drawn_features"][0]["geometry"], geometry)
+                self.assertIsNone(app.session_state["drawn_features"][0]["area_override"])
+                self.assertEqual(app.session_state["drawn_features"][1]["geometry"], original_roof)
+                self.assertEqual(app.session_state["map_center"], [51.76395, -1.21975])
+                self.assertEqual(app.session_state["map_zoom"], 21)
+                self.assertTrue(saved_case.called)
+                self.assertEqual(saved_case.call_args.args[1][0]["geometry"], geometry)
+
+            invalid = {"type": "Polygon", "coordinates": [[
+                [-1.2199, 51.7639], [-1.2197, 51.7640], [-1.2197, 51.7639],
+                [-1.2199, 51.7640], [-1.2199, 51.7639],
+            ]]}
+            map_component.return_value = {"all_drawings": [{"geometry": invalid}]}
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.session_state["drawn_features"][0]["geometry"], moved)
+
 
 if __name__ == "__main__":
     unittest.main()

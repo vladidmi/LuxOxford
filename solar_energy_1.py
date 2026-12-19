@@ -24,6 +24,10 @@ from roof_shadows import (
     roof_height,
 )
 from case_storage import load_case, save_case, saved_case_center, validate_features
+from financial_model import (
+    CASE_INPUTS, SCENARIOS, SHADE_PENALTY, SYSTEM_LOSS,
+    screening_cash_flows, screening_irr,
+)
 
 warnings.filterwarnings("ignore")
 
@@ -122,38 +126,6 @@ def fetch_api_buildings(polygon_json):
     if not features:
         return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
     return gpd.GeoDataFrame.from_features(features, crs="EPSG:4326")
-
-
-def approximate_irr(cash_flows, iterations=100):
-    """
-    Approximates the Internal Rate of Return (IRR) using the bisection method.
-    cash_flows: List of floats, where index 0 is the initial investment (negative),
-                and subsequent indices are the nominal cash flows for each year.
-    """
-    # If the total nominal return is less than the investment, IRR is guaranteed to be negative.
-    if sum(cash_flows) < 0:
-        return -1.0  # Placeholder for "total loss" scenarios
-
-    lower_bound = -0.99  # Lowest possible return (losing 99% of value)
-    upper_bound = 2.0  # Assuming a max 200% annual return to be safe
-
-    for _ in range(iterations):
-        guess_rate = (lower_bound + upper_bound) / 2.0
-
-        # Calculate NPV at the current guessed rate
-        npv = 0.0
-        for t, cf in enumerate(cash_flows):
-            npv += cf / ((1 + guess_rate) ** t)
-
-        # If NPV is positive, our discount rate isn't high enough yet
-        if npv > 0:
-            lower_bound = guess_rate
-        # If NPV is negative, our discount rate is too high
-        else:
-            upper_bound = guess_rate
-
-    # Return the final converged rate
-    return (lower_bound + upper_bound) / 2.0
 
 
 # Load the data into memory
@@ -1093,7 +1065,7 @@ if (
                     shadowed_area *= target_overrides[idx] / total_area
                     total_area = target_overrides[idx]
                 clear_area = total_area - shadowed_area
-                effective_area = clear_area + (shadowed_area * 0.5)
+                effective_area = clear_area + shadowed_area * (1 - SHADE_PENALTY)
 
                 results_list.append(
                     {
@@ -1142,6 +1114,13 @@ if st.session_state.polygon_results:
     )
 
     df = pd.DataFrame(st.session_state.polygon_results)
+    shade_penalty = st.number_input(
+        "Output penalty on shaded area (%)", 0.0, 100.0,
+        SHADE_PENALTY * 100, step=0.01, format="%.2f",
+    ) / 100
+    df["Effective Area (m²)"] = (
+        df["Total Area (m²)"] - df["Shadowed Area (m²)"] * shade_penalty
+    )
     df["Placement Efficiency (%)"] = (
         df["Effective Area (m²)"] / df["Total Area (m²)"] * 100
     ).round(2)
@@ -1192,20 +1171,25 @@ if st.session_state.polygon_results:
     # Filter the math based on the checkboxes!
     active_polygons = edited_df[edited_df["Include"] == True]
     sum_total_area = active_polygons["Total Area (m²)"].sum()
+    sum_shaded_area = active_polygons["Shadowed Area (m²)"].sum()
     sum_effective_area = active_polygons["Effective Area (m²)"].sum()
 
     st.markdown("---")
     st.markdown("### ⚡ Energy and cost assumptions")
 
+    selected_name = st.session_state.selected_case[0] if st.session_state.selected_case else ""
+    default_efficiency, default_irradiance = CASE_INPUTS.get(selected_name, (0.20, 981))
     st.markdown("**Basic Panel & Cost Metrics**")
     col1, col2 = st.columns(2)
     with col1:
-        efficiency = st.slider(
+        efficiency = st.number_input(
             "Panel Efficiency (%)",
-            min_value=10,
-            max_value=40,
-            value=20,
-            step=1,
+            min_value=0.0,
+            max_value=100.0,
+            value=default_efficiency * 100,
+            step=0.01,
+            format="%.4f",
+            key=f"module_efficiency_{selected_name}",
             help=(
                 "Conversion efficiency of the active solar cells. If using a "
                 "panel datasheet's whole-module efficiency, set solar-cell "
@@ -1239,11 +1223,14 @@ if st.session_state.polygon_results:
             step=1,
         )
     with col2:
-        panel_cost_m2 = st.slider(
-            "Panel Cost (£/m²)", min_value=100, max_value=700, value=200, step=10
+        capex_per_kwp = st.number_input(
+            "Installed cost (£/kWp)", min_value=0.0, value=1000.0, step=50.0
         )
 
-    # Hide the complex stuff inside an expander
+    scenario = st.selectbox("Consumption scenario", list(SCENARIOS), index=1)
+    scenario_share, scenario_tariff = SCENARIOS[scenario]
+    system_loss = st.number_input("General system correction (%)", 0.0, 100.0,
+                                  SYSTEM_LOSS * 100, step=0.1) / 100
     with st.expander("⚙️ Advanced Investor Assumptions (Click to expand)"):
         st.markdown(
             "*(Click on any number in the 'Value' column to edit it. The graph will update instantly!)*"
@@ -1254,23 +1241,23 @@ if st.session_state.polygon_results:
             [
                 {
                     "Metric": "Solar Irradiance (kWh/m²/year)",
-                    "Value": 981.0,
+                    "Value": float(default_irradiance),
                     "Hint": "Average solar energy received per square meter per year.",
                 },
                 {
                     "Metric": "Time Span (Years)",
-                    "Value": 10.0,
+                    "Value": 20.0,
                     "Hint": "Total years for the financial projection.",
                 },
                 {
-                    "Metric": "O&M Costs (pence/kWh)",
-                    "Value": 2.0,
-                    "Hint": "Operations & Maintenance costs over time.",
+                    "Metric": "Annual O&M (% of initial investment)",
+                    "Value": 1.5,
+                    "Hint": "Fixed annual expense, independent of generation.",
                 },
                 {
                     "Metric": "Discount Rate (%)",
-                    "Value": 3.85,
-                    "Hint": "Accounts for inflation and the time value of money.",
+                    "Value": 5.0,
+                    "Hint": "Minimum required annual return.",
                 },
                 {
                     "Metric": "Energy Inflation (%)",
@@ -1284,22 +1271,29 @@ if st.session_state.polygon_results:
                 },
                 {
                     "Metric": "Self-Consumption (%)",
-                    "Value": 100.0,
-                    "Hint": "Percentage of energy used directly (100% for hospitals).",
+                    "Value": scenario_share * 100,
+                    "Hint": "Percentage of generation consumed on site.",
                 },
                 {
                     "Metric": "Export Tariff (p/kWh)",
-                    "Value": 15.0,
+                    "Value": scenario_tariff * 100,
                     "Hint": "Price paid for selling unused energy back to the grid.",
                 },
+                {"Metric": "Inverter replacement (% of CAPEX)", "Value": 10.0,
+                 "Hint": "One replacement at the end of the selected year."},
+                {"Metric": "Inverter replacement year", "Value": 12.0,
+                 "Hint": "0 disables the first replacement."},
+                {"Metric": "Residual value (% of CAPEX)", "Value": 0.0,
+                 "Hint": "Asset value received at the end of the assessment period."},
             ]
         )
 
         edited_assumptions = st.data_editor(
             default_assumptions,
+            key=f"financial_assumptions_{selected_name}_{scenario}",
             column_config={
                 "Metric": st.column_config.TextColumn("Assumption", disabled=True),
-                "Value": st.column_config.NumberColumn("Value (✎ Edit)", format="%.1f"),
+                "Value": st.column_config.NumberColumn("Value (✎ Edit)", format="%.2f"),
                 "Hint": st.column_config.TextColumn(
                     "What does this mean?", disabled=True
                 ),
@@ -1307,87 +1301,56 @@ if st.session_state.polygon_results:
             hide_index=True,
             use_container_width=True,
         )
+        second_replacement = st.checkbox("Include a second inverter replacement in year 24")
 
     # Extract variables from the advanced table
     solar_irradiance = edited_assumptions.loc[0, "Value"]
     years = int(edited_assumptions.loc[1, "Value"])
-    om_cost_pence = edited_assumptions.loc[2, "Value"]
+    om_rate = edited_assumptions.loc[2, "Value"] / 100
     discount_rate = edited_assumptions.loc[3, "Value"] / 100.0
     inflation_rate = edited_assumptions.loc[4, "Value"] / 100.0
     degradation_rate = edited_assumptions.loc[5, "Value"] / 100.0
     self_consumption = edited_assumptions.loc[6, "Value"] / 100.0
     export_tariff = edited_assumptions.loc[7, "Value"]
+    replacement_rate = edited_assumptions.loc[8, "Value"] / 100
+    replacement_year = int(edited_assumptions.loc[9, "Value"])
+    residual_rate = edited_assumptions.loc[10, "Value"] / 100
+    if not (1 <= years <= 25 and years == edited_assumptions.loc[1, "Value"]
+            and solar_irradiance >= 0 and om_rate >= 0
+            and discount_rate > -1 and inflation_rate > -1 and 0 <= degradation_rate <= 1
+            and 0 <= self_consumption <= 1 and export_tariff >= 0 and replacement_rate >= 0
+            and replacement_year >= 0 and replacement_year == edited_assumptions.loc[9, "Value"]
+            and 0 <= residual_rate <= 1):
+        st.error("Check the financial assumptions: years must be whole numbers from 1–25, and rates and costs must be in their valid ranges.")
+        st.stop()
 
     # --- INVESTOR-GRADE DCF MATH ENGINE ---
-    initial_investment = sum_total_area * panel_cost_m2
+    model_inputs = dict(
+        total_area=sum_total_area, shaded_area=sum_shaded_area,
+        coverage=cell_coverage / 100, efficiency=efficiency / 100,
+        irradiance=solar_irradiance, system_loss=system_loss,
+        capex_per_kwp=capex_per_kwp, years=years, om_rate=om_rate,
+        discount=discount_rate, growth=inflation_rate, degradation=degradation_rate,
+        self_consumption=self_consumption, grid_price=grid_price / 100,
+        export_tariff=export_tariff / 100, replacement_rate=replacement_rate,
+        replacement_year=replacement_year, residual_rate=residual_rate,
+        second_replacement=second_replacement,
+    )
+    result = screening_cash_flows(**model_inputs, shade_penalty=shade_penalty)
+    no_shade = screening_cash_flows(**model_inputs, shade_penalty=0)
+    initial_investment = result["initial"]
     net_cell_area = sum_total_area * (cell_coverage / 100.0)
     effective_cell_area = sum_effective_area * (cell_coverage / 100.0)
-    base_annual_energy = effective_cell_area * solar_irradiance * (efficiency / 100.0)
+    base_annual_energy = result["year_one"]
 
     years_list = list(range(0, years + 1))
-    cumulative_dcf = [-initial_investment]
-    nominal_cumulative = [-initial_investment]
-
-    current_sum_dcf = -initial_investment
-    current_sum_nominal = -initial_investment
-    total_energy_produced = 0.0
-
-    # Variables for Levelized Cost of Energy (LCOE)
-    npv_costs = initial_investment
-    npv_energy = 0.0
-
-    # New list for IRR math
-    yearly_cash_flows = [-initial_investment]
-
-    for t in range(1, years + 1):
-        # Apply panel degradation
-        current_energy = base_annual_energy * ((1 - degradation_rate) ** (t - 1))
-        total_energy_produced += current_energy
-
-        # Split energy into used vs sold
-        energy_used = current_energy * self_consumption
-        energy_sold = current_energy * (1 - self_consumption)
-
-        # Apply inflation to grid prices
-        current_grid_price = grid_price * ((1 + inflation_rate) ** (t - 1))
-
-        # Calculate cash generated this year (£) accounting for O&M
-        savings_from_use = energy_used * (current_grid_price / 100.0)
-        earnings_from_sale = energy_sold * (export_tariff / 100.0)
-        maintenance_deduction = current_energy * (om_cost_pence / 100.0)
-
-        total_cash_flow_this_year = (
-            savings_from_use + earnings_from_sale - maintenance_deduction
-        )
-        yearly_cash_flows.append(total_cash_flow_this_year)
-
-        # Discount it back to Present Value
-        discounted_cf = total_cash_flow_this_year / ((1 + discount_rate) ** t)
-
-        # Add to cumulative totals
-        current_sum_nominal += total_cash_flow_this_year
-        nominal_cumulative.append(current_sum_nominal)
-
-        current_sum_dcf += discounted_cf
-        cumulative_dcf.append(current_sum_dcf)
-
-        # 1. Discounted Costs for this year
-        discounted_om = maintenance_deduction / ((1 + discount_rate) ** t)
-        npv_costs += discounted_om
-
-        # 2. Discounted Energy for this year
-        discounted_energy = current_energy / ((1 + discount_rate) ** t)
-        npv_energy += discounted_energy
-
-    dcf_total = cumulative_dcf[-1] if cumulative_dcf else 0
-    first_year_savings = (
-        (nominal_cumulative[1] - nominal_cumulative[0])
-        if len(nominal_cumulative) > 1
-        else 0
-    )
-
-    # Calculate final LCOE (converted back to pence for readability)
-    lcoe_pence_per_kwh = (npv_costs / npv_energy) * 100 if npv_energy > 0 else 0
+    yearly_cash_flows = result["cash_flows"]
+    cumulative_dcf = pd.Series(result["discounted"]).cumsum().tolist()
+    nominal_cumulative = pd.Series(yearly_cash_flows).cumsum().tolist()
+    total_energy_produced = sum(result["energy"])
+    dcf_total = result["npv"]
+    first_year_savings = yearly_cash_flows[1]
+    lcoe_pence_per_kwh = result["lcoe"] * 100 if result["lcoe"] is not None else None
 
     st.markdown("#### **Placement Results**")
     m1, m2, m3, m4 = st.columns(4)
@@ -1411,7 +1374,7 @@ if st.session_state.polygon_results:
     m1, m2, m3, m4 = st.columns(4)
 
     m1.metric("Total Initial Investment", f"£{initial_investment:,.2f}")
-    m2.metric("1st Year Cash Savings", f"£{first_year_savings:,.2f}")
+    m2.metric("1st Year Net Cash Flow", f"£{first_year_savings:,.2f}")
     m3.metric(f"{years}-Year Net Present Value (NPV)", f"£{dcf_total:,.2f}")
 
     net_roi = (
@@ -1420,6 +1383,21 @@ if st.session_state.polygon_results:
         else 0
     )
     m4.metric(f"{years}-Year Net ROI (%)", f"{net_roi:.2f}%")
+    st.caption(f"Mapped capacity: {result['capacity']:,.2f} kWp · Annual O&M: £{initial_investment * om_rate:,.2f}")
+    comparison = st.columns(3)
+    comparison[0].metric("NPV without shade penalty", f"£{no_shade['npv']:,.0f}")
+    comparison[1].metric("NPV lost to shade", f"£{no_shade['npv'] - dcf_total:,.0f}")
+    comparison[2].metric("Maximum acceptable investment", f"£{result['ceiling']:,.0f}" if result['ceiling'] is not None else "n.a.")
+    full_shade = screening_cash_flows(**{**model_inputs, "shaded_area": sum_total_area},
+                                      shade_penalty=shade_penalty)
+    npv_delta = no_shade["npv"] - full_shade["npv"]
+    break_even_share = no_shade["npv"] / npv_delta if npv_delta > 0 else None
+    st.caption(
+        f"Break-even shaded share: {break_even_share:.1%}"
+        if break_even_share is not None and 0 <= break_even_share <= 1
+        else "Break-even shaded share: no crossing between 0% and 100%."
+    )
+    st.info("Above hurdle" if dcf_total > 0 else "At or below hurdle — investigate cost, layout or yield.")
 
     payback_year = next((t for t, val in enumerate(cumulative_dcf) if val >= 0), None)
 
@@ -1427,16 +1405,16 @@ if st.session_state.polygon_results:
     if payback_year is not None and payback_year <= 10:
         payback_bg = "#28a745"  # Green
         payback_heading = f"{payback_year} Years"
-        payback_text = f"✅ FAST RECOVERY: The project pays for itself in {payback_year} years, leaving {years - payback_year} years of pure profit before the project lifespan ends."
+        payback_text = f"Discounted cumulative cash flow first reaches zero in year {payback_year}."
     else:
         payback_bg = "#dc3545"  # Red
         if payback_year is None:
             payback_heading = "Beyond Range"
-            payback_text = f"❌ NO GO: The system will not break even within the {years}-year lifespan. The upfront cost outweighs the long-term savings."
+            payback_text = f"Discounted cumulative cash flow stays below zero throughout the {years}-year assessment."
         else:
             payback_heading = f"{payback_year} Years"
             payback_text = (
-                f"❌ HIGH RISK: Taking {payback_year} years to break even is risky."
+                f"Discounted payback exceeds the 10-year screening guideline."
             )
 
     st.markdown(
@@ -1451,40 +1429,46 @@ if st.session_state.polygon_results:
         unsafe_allow_html=True,
     )
 
-    compound_annual_growth_rate = (
-        ((((net_roi / 100) + 1) ** (1 / years)) - 1)
-        if (years > 0 and net_roi > -100)
-        else 0
-    )
-
     # --- BIG IRR BANNER (The Capital Test) ---
-    irr_rate = approximate_irr(yearly_cash_flows)
+    irr_rate = screening_irr(yearly_cash_flows)
+    irr_display = f"{irr_rate * 100:.2f}%" if irr_rate is not None else "n.a."
 
     # We compare the IRR directly against the investor's Discount Rate (Opportunity Cost)
-    if irr_rate >= discount_rate:
+    if irr_rate is None:
+        irr_bg = "#64748b"
+        irr_text = "IRR is not reported for non-conventional cash flows or when no unique return can be calculated. Use NPV for the screening decision."
+    elif irr_rate >= discount_rate:
         irr_bg = "#28a745"  # Green
-        irr_text = f"✅ STRONG YIELD: Your project generates an Internal Rate of Return of {irr_rate * 100:.2f}%. This beats your target bank/discount rate of {discount_rate * 100:.2f}%, meaning this is a smart use of capital."
+        irr_text = f"IRR meets the {discount_rate * 100:.2f}% required return. Use NPV as the primary screening measure."
     elif irr_rate > 0:
         irr_bg = "#fd7e14"  # Orange for caution
-        irr_text = f"⚠️ WEAK YIELD: Your project generates an IRR of {irr_rate * 100:.2f}%. Because this is lower than your target bank rate of {discount_rate * 100:.2f}%, you mathematically might be better off leaving your money in the bank."
+        irr_text = f"IRR falls below the {discount_rate * 100:.2f}% required return."
     else:
         irr_bg = "#dc3545"  # Red
-        irr_text = "❌ NEGATIVE YIELD: This project will never recover its costs over the given timeframe. It operates at a fundamental loss."
+        irr_text = "The calculated annual return is zero or negative."
 
     st.markdown(
         f"""
         <div style="background-color: {irr_bg}; padding: 5px; border-radius: 10px; text-align: center; margin-top: 25px; margin-bottom: 25px; box-shadow: 0 4px 6px rgba(0,0,0,0.1);">
             <h3 style="color: white; margin: 0 0 3px 0; font-family: sans-serif;">📈 Internal Rate of Return (IRR)</h3>
-            <h2 style="color: white; margin: 0; font-family: sans-serif;">{irr_rate * 100:.2f}%</h2>
+            <h2 style="color: white; margin: 0; font-family: sans-serif;">{irr_display}</h2>
             <hr style="border-color: rgba(255,255,255,0.3); margin: 3px 0;">
             <p style="color: white; font-size: 16px; margin: 0;"><em>{irr_text}</em></p>
         </div>
     """,
         unsafe_allow_html=True,
     )
+    positive_pv = sum(max(cf, 0) for cf in result["discounted"])
+    negative_pv = -sum(min(cf, 0) for cf in result["discounted"])
+    if positive_pv > 0 and negative_pv > 0:
+        err = (positive_pv / negative_pv) ** (1 / years) * (1 + discount_rate) - 1
+        st.caption(f"External rate of return (ERR): {err:.2%}, using the discount rate for financing and reinvestment.")
 
     # --- BIG LCOE BANNER (The Efficiency Test) ---
-    if lcoe_pence_per_kwh < grid_price:
+    if lcoe_pence_per_kwh is None:
+        lcoe_bg = "#64748b"
+        lcoe_text = "LCOE is unavailable when generation is zero."
+    elif lcoe_pence_per_kwh < grid_price:
         lcoe_bg = "#28a745"  # Green
         lcoe_text = f"✅ SUCCESS: Your system produces energy at {lcoe_pence_per_kwh:.2f} p/kWh, which is cheaper than buying it from the grid at {grid_price} p/kWh."
     else:
@@ -1495,7 +1479,7 @@ if st.session_state.polygon_results:
         f"""
         <div style="background-color: {lcoe_bg}; padding: 5px; border-radius: 10px; text-align: center; margin-top: 25px; margin-bottom: 25px; box-shadow: 0 4px 6px rgba(0,0,0,0.1);">
             <h3 style="color: white; margin: 0 0 3px 0; font-family: sans-serif;">🏭 Levelized Cost of Energy (LCOE)</h3>
-            <h2 style="color: white; margin: 0; font-family: sans-serif;">{lcoe_pence_per_kwh:.2f} pence / kWh</h2>
+            <h2 style="color: white; margin: 0; font-family: sans-serif;">{f"{lcoe_pence_per_kwh:.2f} pence / kWh" if lcoe_pence_per_kwh is not None else "n.a."}</h2>
             <hr style="border-color: rgba(255,255,255,0.3); margin: 3px 0;">
             <p style="color: white; font-size: 16px; margin: 0;"><em>{lcoe_text}</em></p>
         </div>
