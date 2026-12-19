@@ -36,6 +36,7 @@ warnings.filterwarnings("ignore")
 ox.settings.timeout = 25
 DATA_PATH = Path(__file__).resolve().parent / "local_buildings_10km.geojson"
 BUILDING_CACHE_PATH = Path(__file__).resolve().parent / "cache" / "buildings"
+CASE_BUILDINGS_PATH = Path(__file__).resolve().parent / "case_buildings"
 CASE_PATH = Path(__file__).resolve().parent / "saved_cases"
 SHADOW_MODEL_VERSION = "ground-behind-building-v2"
 CASE_LOCATIONS = [
@@ -121,8 +122,12 @@ def fetch_api_buildings(polygon_json):
             "Try again later or calculate a smaller area."
         ) from exc
     if result.returncode:
-        print(result.stderr)
-        raise RuntimeError("Building lookup failed. Please try again later.")
+        print(f"OSM building lookup exited with code {result.returncode}: {result.stderr}", file=sys.stderr)
+        raise RuntimeError(
+            "The live OpenStreetMap building lookup failed and no local dataset "
+            "covers this drawing. Try again later or select a research case with "
+            "bundled building data."
+        )
     features = json.loads(result.stdout)["features"]
     if not features:
         return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
@@ -888,6 +893,12 @@ if (
                         f"Error processing local building data: {e}. Falling back to API."
                     )
                     pass  # If this fails, we just let it fall through to Attempt 2
+
+            # Use published research data before contacting the live service.
+            if buildings is None:
+                buildings = load_buildings(buffered_area, CASE_BUILDINGS_PATH)
+                if buildings is not None:
+                    st.session_state.building_data_source = "bundled research case dataset"
 
             # Reuse a saved download when its coverage includes the new drawing.
             if buildings is None:
