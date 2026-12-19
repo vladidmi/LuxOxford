@@ -150,8 +150,7 @@ class CaseTests(unittest.TestCase):
                 self.assertEqual(app.session_state["drawn_features"][1]["geometry"], original_roof)
                 self.assertEqual(app.session_state["map_center"], [51.76395, -1.21975])
                 self.assertEqual(app.session_state["map_zoom"], 21)
-                self.assertTrue(saved_case.called)
-                self.assertEqual(saved_case.call_args.args[1][0]["geometry"], geometry)
+                saved_case.assert_not_called()
 
             invalid = {"type": "Polygon", "coordinates": [[
                 [-1.2199, 51.7639], [-1.2197, 51.7640], [-1.2197, 51.7639],
@@ -161,6 +160,48 @@ class CaseTests(unittest.TestCase):
             app.run()
             self.assertFalse(app.exception)
             self.assertEqual(app.session_state["drawn_features"][0]["geometry"], moved)
+
+    def test_published_case_is_private_and_resettable(self):
+        from streamlit.testing.v1 import AppTest
+        import geopandas as gpd
+
+        app_path = str(Path(__file__).with_name("solar_energy_1.py"))
+        original_path = Path(__file__).parent / "saved_cases" / "case_1.json"
+        original_bytes = original_path.read_bytes()
+        original = load_case(original_path)
+        empty_buildings = gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
+        # Use the normal case buttons and drawing controls without network access.
+        with patch("streamlit_folium.st_folium", return_value={}), patch(
+            "building_cache.load_buildings", return_value=empty_buildings
+        ), patch("case_storage.save_case") as writer:
+            first = AppTest.from_file(app_path, default_timeout=60).run()
+            next(b for b in first.button if b.label == "Cardross").click().run()
+            self.assertFalse(first.exception)
+            self.assertEqual(first.session_state["drawn_features"], original)
+            roof = next(f for f in original if f["kind"] == "Draw higher roof")
+            height_input = next(i for i in first.number_input if "Higher roof 1:" in i.label)
+            height_input.set_value(float(roof["extra_height"]) + 1).run()
+            self.assertFalse(first.exception)
+            next(b for b in first.button if b.label == "Delete").click().run()
+            self.assertEqual(len(first.session_state["drawn_features"]), len(original) - 1)
+            next(b for b in first.button if b.label == "Clear drawings").click().run()
+            self.assertEqual(first.session_state["drawn_features"], [])
+            self.assertIsNone(first.session_state["polygon_results"])
+            next(b for b in first.button if b.label == "BL South West").click().run()
+            next(b for b in first.button if b.label == "Cardross").click().run()
+            self.assertEqual(first.session_state["drawn_features"], [])
+
+            second = AppTest.from_file(app_path, default_timeout=60).run()
+            next(b for b in second.button if b.label == "Cardross").click().run()
+            self.assertFalse(second.exception)
+            self.assertEqual(second.session_state["drawn_features"], original)
+
+            next(b for b in first.button if b.label == "Reset case").click().run()
+            self.assertFalse(first.exception)
+            self.assertEqual(first.session_state["drawn_features"], original)
+            self.assertIsNotNone(first.session_state["polygon_results"])
+            self.assertEqual(original_path.read_bytes(), original_bytes)
+            writer.assert_not_called()
 
 
 if __name__ == "__main__":

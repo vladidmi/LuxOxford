@@ -23,7 +23,8 @@ from roof_shadows import (
     raised_ground_shadow,
     roof_height,
 )
-from case_storage import load_case, save_case, saved_case_center, validate_features
+from case_storage import load_case, saved_case_center, validate_features
+from copy import deepcopy
 from financial_model import (
     CASE_INPUTS, SCENARIOS, SHADE_PENALTY, SYSTEM_LOSS,
     screening_cash_flows, screening_irr,
@@ -160,6 +161,8 @@ if "map_view_token" not in st.session_state:
     st.session_state.map_view_token = uuid4().hex
 if "selected_case" not in st.session_state:
     st.session_state.selected_case = None
+if "case_workspaces" not in st.session_state:
+    st.session_state.case_workspaces = {}
 if "building_data_source" not in st.session_state:
     st.session_state.building_data_source = None
 if "replacing_feature_id" not in st.session_state:
@@ -259,12 +262,34 @@ def case_file(case_name):
     return CASE_PATH / f"case_{index + 1}.json"
 
 
-def save_current_case():
-    if st.session_state.selected_case:
-        save_case(
-            case_file(st.session_state.selected_case[0]),
-            st.session_state.drawn_features,
-        )
+def open_case(case_name, address, latitude, longitude, *, reset=False):
+    """Load a published case or a visitor's private working copy."""
+    workspaces = st.session_state.case_workspaces
+    if not reset and st.session_state.selected_case:
+        previous_name = st.session_state.selected_case[0]
+        workspaces[previous_name] = deepcopy(st.session_state.drawn_features)
+
+    if reset or case_name not in workspaces:
+        features = load_case(case_file(case_name))
+    else:
+        features = deepcopy(workspaces[case_name])
+
+    if reset:
+        workspaces.pop(case_name, None)
+    st.session_state.map_center = saved_case_center(features, (latitude, longitude))
+    st.session_state.map_zoom = 19
+    st.session_state.map_view_token = uuid4().hex
+    st.session_state.selected_case = (case_name, address)
+    st.session_state.replacing_feature_id = None
+    st.session_state.selected_edit_feature_id = None
+    st.session_state.map_layers = None
+    st.session_state.polygon_results = None
+    st.session_state.building_data_source = None
+    st.session_state.drawn_features = features
+    st.session_state.recalculate_on_change = any(
+        entry["kind"] == "Draw solar panels" for entry in features
+    )
+    st.session_state.map_epoch += 1
 
 
 def invalidate_calculation():
@@ -299,30 +324,24 @@ with controls_column:
                 help=f"{case_name} · {address}",
             ):
                 try:
-                    save_current_case()
-                    saved_features = load_case(case_file(case_name))
+                    open_case(case_name, address, latitude, longitude)
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     st.error(f"Could not switch saved cases: {exc}")
                     st.stop()
-                st.session_state.map_center = saved_case_center(
-                    saved_features, (latitude, longitude)
-                )
-                st.session_state.map_zoom = 19
-                st.session_state.map_view_token = uuid4().hex
-                st.session_state.selected_case = (case_name, address)
-                st.session_state.replacing_feature_id = None
-                st.session_state.selected_edit_feature_id = None
-                st.session_state.map_layers = None
-                st.session_state.polygon_results = None
-                st.session_state.building_data_source = None
-                st.session_state.drawn_features = saved_features
-                st.session_state.recalculate_on_change = any(
-                    item["kind"] == "Draw solar panels" for item in saved_features
-                )
-                st.session_state.map_epoch += 1
                 st.rerun()
     if st.session_state.selected_case:
         st.caption(st.session_state.selected_case[1])
+        if st.button("Reset case", use_container_width=True,
+                     help="Restore the original published panel and roof drawings."):
+            selected = next(case for case in CASE_LOCATIONS
+                            if case[0] == st.session_state.selected_case[0])
+            try:
+                open_case(*selected, reset=True)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                st.error(f"Could not restore the original case: {exc}")
+                st.stop()
+            st.rerun()
+        st.caption("Your drawing changes are private to this session. Reset case restores the original research layout.")
     else:
         st.caption("Choose a case or move the map to your own building.")
 
@@ -394,7 +413,7 @@ with controls_column:
         f"Drawn: {panel_count} panel area(s) · {roof_count} higher roof section(s)"
     )
     if st.session_state.drawn_features:
-        with st.expander("Manage saved polygons"):
+        with st.expander("Manage polygons"):
             st.caption(
                 "Edit vertices in the map mode above, or switch to a draw mode to replace a shape. "
                 "Roof height changes update shading immediately."
@@ -417,22 +436,17 @@ with controls_column:
                             max_value=100.0,
                             value=float(entry["extra_height"]),
                             step=0.5,
-                            key=f"roof_height_{feature_id}",
+                            key=f"roof_height_{st.session_state.map_view_token}_{feature_id}",
                         )
                         if height != entry["extra_height"]:
                             entry["extra_height"] = height
                             invalidate_calculation()
-                            try:
-                                save_current_case()
-                            except (OSError, ValueError) as exc:
-                                st.error(f"Could not save the new height: {exc}")
-                                st.stop()
                             st.rerun()
                     else:
                         measured = calculate_true_area(
                             shape(entry["geometry"]), Geod(ellps="WGS84")
                         )
-                        with st.form(f"panel_area_{feature_id}"):
+                        with st.form(f"panel_area_{st.session_state.map_view_token}_{feature_id}"):
                             override = st.checkbox(
                                 "Use a custom area",
                                 value=entry.get("area_override") is not None,
@@ -447,11 +461,6 @@ with controls_column:
                             if st.form_submit_button("Apply area"):
                                 entry["area_override"] = area if override else None
                                 invalidate_calculation()
-                                try:
-                                    save_current_case()
-                                except (OSError, ValueError) as exc:
-                                    st.error(f"Could not save the area: {exc}")
-                                    st.stop()
                                 st.rerun()
                     edit_column, delete_column = st.columns(2)
                     with edit_column:
@@ -480,13 +489,6 @@ with controls_column:
                                 st.session_state.selected_edit_feature_id = None
                             invalidate_calculation()
                             st.session_state.map_epoch += 1
-                            try:
-                                save_current_case()
-                            except (OSError, ValueError) as exc:
-                                st.error(
-                                    f"Polygon deleted in this session but could not be saved: {exc}"
-                                )
-                                st.stop()
                             st.rerun()
             if st.session_state.replacing_feature_id:
                 if st.button("Cancel replacement", use_container_width=True):
@@ -494,22 +496,10 @@ with controls_column:
                     st.session_state.map_epoch += 1
                     st.rerun()
     if st.button(
-        "Save case drawings",
-        disabled=not st.session_state.selected_case,
-        use_container_width=True,
-    ):
-        try:
-            save_current_case()
-            st.success("Case drawings saved on this computer.")
-        except (OSError, ValueError) as exc:
-            st.error(f"Could not save case: {exc}")
-    st.caption(
-        "New drawings and edits save automatically for the selected case. Case buttons restore them next time."
-    )
-    if st.button(
         "Clear drawings",
         use_container_width=True,
         disabled=not st.session_state.drawn_features,
+        help="Remove all drawings from your current working copy. Published cases remain available.",
     ):
         st.session_state.drawn_features = []
         st.session_state.replacing_feature_id = None
@@ -519,11 +509,6 @@ with controls_column:
         st.session_state.polygon_results = None
         st.session_state.building_data_source = None
         st.session_state.map_epoch += 1
-        try:
-            save_current_case()
-        except (OSError, ValueError) as exc:
-            st.error(f"Drawings cleared in this session but could not be saved: {exc}")
-            st.stop()
         st.rerun()
 
 # --- Map Layout Preserver ---
@@ -824,11 +809,6 @@ changed = (
     else remember_drawings(output.get("all_drawings"))
 )
 if changed:
-    try:
-        save_current_case()
-    except (OSError, ValueError) as exc:
-        st.error(f"Drawings kept in this session but could not be saved: {exc}")
-        st.stop()
     st.rerun()
 st.caption(
     "Map key: orange = panels · purple = higher roof · blue outline = mapped building · grey = building shadow on the ground · dark area on orange = panel shade."
